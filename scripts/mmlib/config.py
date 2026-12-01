@@ -58,19 +58,24 @@ def _selected(errs, where, t, providers):
 
 
 def skill_path(repo, entry):
-    """A review.skills.always entry: `~` and absolute paths as they are, anything else relative to the repo."""
+    """A review.skills.always or .folders entry: `~` and absolute paths as they are, anything else relative to the repo."""
     p = Path(os.path.expanduser(entry))
     return p if p.is_absolute() else Path(repo) / p
 
 
 def _skills(errs, value, repo):
-    if not (isinstance(value, dict) and isinstance(value.get("auto"), bool) and isinstance(value.get("always"), list)
-            and all(isinstance(s, str) and s for s in value["always"])):
-        errs.append('review.skills must be {"always": [skill file paths], "auto": true | false}')
+    def paths(key):
+        return isinstance(value.get(key), list) and all(isinstance(s, str) and s for s in value[key])
+
+    if not (isinstance(value, dict) and isinstance(value.get("auto"), bool) and paths("always") and paths("folders")):
+        errs.append('review.skills must be {"always": [skill file paths], "folders": [skill folder paths], '
+                    '"auto": true | false}')
         return
     if repo is not None:
         errs.extend(f"review.skills.always: no such file: {s}" for s in value["always"]
                     if not skill_path(repo, s).is_file())
+        errs.extend(f"review.skills.folders: no such folder: {s}" for s in value["folders"]
+                    if not skill_path(repo, s).is_dir())
 
 
 def require_selected(cfg, where, spec):

@@ -453,17 +453,50 @@ class Request(WorkerTest):
     def test_reviewer_reads_the_configured_skills_and_picks_more_for_the_change(self):
         (self.repo / "skills").mkdir()
         (self.repo / "skills" / "SKILL.md").write_text("review like this", encoding="utf-8")
-        prompt = self.review_prompt(skills={"always": ["skills/SKILL.md"], "auto": True})
+        prompt = self.review_prompt(skills={"always": ["skills/SKILL.md"], "folders": [], "auto": True})
         self.assertIn(f"- {str(self.repo.resolve()).replace(chr(92), '/')}/skills/SKILL.md", prompt)
         self.assertIn("gh pr diff 14 --name-only", prompt)
         self.assertIn("Skills used:", prompt)
         self.assertIn(f"git diff origin/staging...{HEAD}", prompt)  # the skill's fixed point, given up front
         self.assertIn("never start sub-agents", prompt)  # even when a skill says to
         self.assertIn("correctness bugs; security", prompt)  # kept: a skill may not look for these
+        self.assertNotIn("skill-catalog", prompt)
         self.assertNotIn("{{", prompt)
 
+    def skill(self, folder, name, front):
+        path = self.repo / folder / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\n{front}\n---\nbody of {name}\n", encoding="utf-8")
+        return path.resolve().as_posix()
+
+    def test_skills_in_the_repo_folders_are_listed_for_the_reviewer(self):
+        """A reviewer worktree has none of them when the folders are not tracked in git."""
+        tf = self.skill(".a/skills", "terraform-test", "name: terraform-test\ndescription: Write Terraform tests.")
+        pg = self.skill(".a/skills", "pg", "name: postgres-tables\ndescription: >-\n  Design a Postgres\n  schema.\nversion: 1")
+        other = self.skill(".b/skills", "terraform-test", "name: terraform-test\ndescription: older copy")
+        only_b = self.skill(".b/skills", "slides", 'name: slides\ndescription: "Make slides"')
+        self.skill(".a/skills", "code-review", "name: code-review\ndescription: already always read")
+        self.skill(".b/skills", "triage", "name: triage\ndescription: the review rules file")
+        prompt = self.review_prompt(instructions=".b/skills/triage/SKILL.md", skills={
+            "always": [".a/skills/code-review/SKILL.md"], "folders": [".a/skills", ".b/skills"], "auto": True})
+        catalog_path = self.p("prompts", "skill-catalog.md")
+        self.assertIn(catalog_path.resolve().as_posix(), prompt)
+        catalog = catalog_path.read_text(encoding="utf-8")
+        self.assertIn(f"- terraform-test: Write Terraform tests. [{tf}]", catalog)
+        self.assertIn(f"- postgres-tables: Design a Postgres schema. [{pg}]", catalog)
+        self.assertIn(f"- slides: Make slides [{only_b}]", catalog)
+        self.assertNotIn(other, catalog)  # same name: the first folder wins
+        self.assertNotIn("already always read", catalog)
+        self.assertNotIn("the review rules file", catalog)
+
+    def test_no_catalog_without_auto(self):
+        self.skill(".a/skills", "x", "name: x\ndescription: y")
+        prompt = self.review_prompt(skills={"always": [], "folders": [".a/skills"], "auto": False})
+        self.assertNotIn("skill-catalog", prompt)
+        self.assertFalse(self.p("prompts", "skill-catalog.md").exists())
+
     def test_no_skill_sections_when_none_are_configured(self):
-        prompt = self.review_prompt(skills={"always": [], "auto": False})
+        prompt = self.review_prompt(skills={"always": [], "folders": [], "auto": False})
         self.assertNotIn("Review skills", prompt)
         self.assertNotIn("--name-only", prompt)
         self.assertNotIn("Skills used:", prompt)

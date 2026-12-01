@@ -865,16 +865,23 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
     rules = review.get("instructions")
     skills = review["skills"]
     listed = "\n".join(f"- {fwd(C.skill_path(ctx.repo, s).resolve())}" for s in skills["always"])
+    catalog = ""
+    if skills["auto"]:
+        listing = skill_catalog(ctx.repo, skills, rules)
+        if listing:
+            target = ctx.p("prompts", "skill-catalog.md")
+            ctx.act(f"write prompts/{target.name}", write_atomic, target, listing)
+            catalog = fwd(target.resolve())
     text = render(read_text(REVIEWER_TEMPLATE),
                   {"pr": int(pr), "url": rv.get("url") or f"#{int(pr)}", "key": key, "title": m.get("title", ""),
                    "round": number, "sha": sha, "goal": m.get("goal") or "(see ticket)",
-                   "rules": fwd(ctx.repo / rules) if rules else "", "selfTag": review["selfTag"], "skills": listed,
+                   "rules": fwd(ctx.repo / rules) if rules else "", "selfTag": review["selfTag"], "skills": listed, "catalog": catalog,
                    "base": m.get("base") or st["config"]["baseBranch"],
                    "notify": threads.notify_call(f"{key}-review-{number}", me,
                                                  f"Reviewer finished round {number} of PR #{int(pr)}. Run: MM review "
                                                  f"check {key} and continue your review loop.")},
                   st["config"]["delivery"], {"rules": bool(rules), "fixedskills": bool(listed),
-                                             "autoskills": skills["auto"],
+                                             "autoskills": skills["auto"], "catalog": bool(catalog),
                                              "anyskills": bool(listed) or skills["auto"]})
     path = ctx.p("prompts", f"{key}.review-{number}.txt")
     ctx.act(f"write prompts/{path.name}", write_atomic, path, text)
@@ -924,6 +931,46 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
     emit("NEXT", f"call t3_thread_launch with exactly that JSON, then mm review record {key} --thread <threadId>, then "
                  f"end your turn; the reviewer messages you when done: mm review check {key}")
     return True
+
+
+def skill_summary(path):
+    """(name, description) from a SKILL.md's front matter; the folder name when it has none."""
+    lines = read_text(path).lstrip("\ufeff").splitlines()
+    fields, key = {}, None
+    if lines and lines[0].strip() == "---":
+        for text in lines[1:]:
+            if text.strip() == "---":
+                break
+            found = re.match(r"([A-Za-z_-]+):\s*(.*)$", text)
+            if found:
+                key = found.group(1)
+                value = found.group(2).strip()
+                fields[key] = "" if value[:1] in (">", "|") else value
+            elif key and text[:1] in (" ", "\t"):
+                fields[key] = f"{fields[key]} {text.strip()}"
+
+    def clean(name):
+        return fields.get(name, "").strip().strip("\"'")
+
+    return clean("name") or path.parent.name, clean("description")
+
+
+def skill_catalog(repo, skills, rules):
+    """One line per skill in review.skills.folders, first folder wins a name. Left out: the skills every review reads
+    anyway and the review rules file."""
+    fixed = [C.skill_path(repo, s).resolve() for s in skills["always"]]
+    if rules:
+        fixed.append((Path(repo) / rules).resolve())
+    seen = {skill_summary(p)[0] for p in fixed if p.name == "SKILL.md" and p.is_file()}
+    out = []
+    for folder in skills["folders"]:
+        for path in sorted(C.skill_path(repo, folder).glob("*/SKILL.md")):
+            name, about = skill_summary(path)
+            if name in seen or path.resolve() in fixed:
+                continue
+            seen.add(name)
+            out.append(f"- {name}: {short(about, 220)} [{fwd(path.resolve())}]")
+    return "\n".join(out) + "\n" if out else ""
 
 
 def start_reviewer(ctx, title, task, spec, base, branch):

@@ -408,14 +408,17 @@ class ConfigCommands(MMTest):
         self.assertIn("conflictResolver must be null", out)
 
     def test_review_skills_must_be_complete_and_exist(self):
-        for bad, want in (({"always": []}, "review.skills must be"), ([], "review.skills must be"),
-                          ({"always": "x", "auto": True}, "review.skills must be"),
-                          ({"always": ["no/SKILL.md"], "auto": True}, "review.skills.always: no such file: no/SKILL.md")):
+        ok = {"always": [], "folders": [], "auto": True}
+        for bad, want in (({"always": [], "auto": True}, "review.skills must be"), ([], "review.skills must be"),
+                          ({**ok, "always": "x"}, "review.skills must be"), ({**ok, "folders": [1]}, "review.skills must be"),
+                          ({**ok, "always": ["no/SKILL.md"]}, "review.skills.always: no such file: no/SKILL.md"),
+                          ({**ok, "folders": ["no-dir"]}, "review.skills.folders: no such folder: no-dir")):
             self.write_config(base_config(review={"skills": bad}))
             self.assertIn(want, self.mm("config-check")[1], bad)
         skill = self.tmp / "SKILL.md"  # outside the repo: a skill installed for the user, given by full path
         skill.write_text("x", encoding="utf-8")
-        self.write_config(base_config(review={"skills": {"always": [str(skill)], "auto": False}}))
+        self.write_config(base_config(review={"skills": {"always": [str(skill)], "folders": [str(self.tmp)],
+                                                        "auto": False}}))
         self.assertEqual(self.mm("config-check")[0], 0)
 
 

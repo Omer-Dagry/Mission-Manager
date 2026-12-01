@@ -27,7 +27,7 @@
 
   "review": {
     "instructions": null,
-    "skills": {"always": [], "auto": true},
+    "skills": {"always": [], "folders": [], "auto": true},
     "levels": {
       "light": {"provider": "", "model": "", "options": {}},
       "standard": {"provider": "", "model": "", "options": {}},
