@@ -2,10 +2,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from helpers import MERGED_REPORT, MMTest, agents_json, lane, mission, state
+from helpers import MERGED_REPORT, MMTest, base_config, lane, mission, state
+from mmlib import config as C
 from mmlib import reports, schedule
 from mmlib import state as S
 from mmlib.run import Result
@@ -45,9 +48,8 @@ class Ingest(MMTest):
         self.heartbeat("B-1", "in_review", 3, pr=15)
         return wt1, wt2
 
-    def test_merged_unblocks_dependent_after_archive_and_nudges(self):
+    def test_merged_unblocks_dependent_after_archive(self):
         self.two_lanes()
-        self.fake.on(["gh", "pr", "view", "15"], Result(0, '{"mergeable":"UNKNOWN"}'), Result(0, '{"mergeable":"CONFLICTING"}'))
         self.report("A-1", MERGED_REPORT.format(pr=14, key="A-1", areas="backend/x"))
         code, out = self.mm("ingest")
         self.assertEqual(code, 0, out)
@@ -60,10 +62,6 @@ class Ingest(MMTest):
         self.assertIn("L1 next=A-2 ready", out)
         arch = json.loads(next(self.p("archived").glob("archive-*.json")).read_text(encoding="utf-8"))
         self.assertEqual(arch["missions"][0]["pr"]["number"], 14)
-        self.assertTrue(self.fake.called("claude", "stop", "s1"))
-        self.assertEqual(len(list(self.p("events", "L2").glob("rebase-*.json"))), 1)
-        ev = json.loads(next(self.p("events", "L2").glob("rebase-*.json")).read_text(encoding="utf-8"))
-        self.assertEqual(ev, {"type": "rebase", "reason": "A-1 merged"})
         self.assertFalse(self.p("reports", "A-1.md").exists())
         self.assertTrue(self.p("reports", "ingested", "A-1.1.merged.md").exists())
         # status agrees after archive
@@ -85,9 +83,7 @@ class Ingest(MMTest):
         code, out = self.mm("ingest")
         self.assertIn("L1 done → worktree removed, lane archived", out)
         self.assertTrue(self.fake.called("git", "worktree", "remove", wt))
-        self.assertTrue(self.fake.called("claude", "rm", "s1"))
         self.assertEqual(self.state()["lanes"], [])
-        self.assertTrue(self.p("archived", "events", "L1").is_dir() or not self.p("events", "L1").exists())
 
     def test_merged_deletes_local_branch_detaching_kept_worktree(self):
         wt1, _ = self.two_lanes()
@@ -165,7 +161,6 @@ class Ingest(MMTest):
         self.two_lanes()
         self.report("B-1", "STATUS: partial\nNOTES: Rerun killed by system low-memory reaper; shared .run.lock busy; "
                            "RequestLimitReachedException + request limit reached 409 done. Left: rerun tests\n")
-        self.fake.on(["claude", "logs", "s2"], Result(0, "running tests\nKilled: low memory\n"))
         code, out = self.mm("ingest")
         st = self.state()
         b1 = next(m for m in st["missions"] if m["id"] == "B-1")
@@ -180,14 +175,25 @@ class Ingest(MMTest):
         self.assertIn("PARTIAL (not a usage limit)", out)
         self.assertIn("mm resume B-1 --kind retry", out)
 
-    def test_partial_limit_found_in_session_log(self):
-        self.two_lanes()
-        self.report("B-1", "STATUS: partial\nNOTES: stopped; left: PR\n")
-        self.fake.on(["claude", "logs", "s2"], Result(0, "Claude usage limit reached. resets at 17:00\n"))
-        self.mm("ingest")
-        b1 = next(m for m in self.state()["missions"] if m["id"] == "B-1")
-        self.assertEqual((b1["status"], b1["resumeHint"]), ("waiting_limit", "17:00"))
 
+    def test_done_without_report_classifies_the_stop(self):
+        self.two_lanes()
+        code, out = self.mm("done", "B-1", "--error", "Claude usage limit reached. resets at 17:00")
+        b1 = next(m for m in self.state()["missions"] if m["id"] == "B-1")
+        self.assertEqual((b1["status"], b1["resumeHint"]), ("waiting_limit", "17:00"), out)
+        self.assertIn("mm resume B-1 --kind limit", out)
+        self.assertEqual(self.mm("done", "A-1")[0], 2)  # no report and no reason: nothing is assumed stopped
+        self.mm("done", "A-1", "--error", "thread ended without a report")
+        a1 = next(m for m in self.state()["missions"] if m["id"] == "A-1")
+        self.assertEqual(a1["status"], "partial_retry")
+        self.assertIn("without a report", a1["lastError"])
+
+    def test_done_with_report_ingests_it(self):
+        self.two_lanes()
+        self.report("A-1", MERGED_REPORT.format(pr=14, key="A-1", areas="backend/x"))
+        code, out = self.mm("done", "A-1", "--error", "ignored when a report exists")
+        self.assertIn("A-1", self.state()["doneKeys"], out)
+        self.assertIn("SLOTS", out)  # a full tick followed
     def test_two_archives_same_day_merge(self):
         wt = self.worktree("L1")
         self.write_state(state([mission("A-1", "L1", "running"), mission("A-2", "L1")],
@@ -206,38 +212,7 @@ class Ingest(MMTest):
         self.assertEqual(ids, ["A-1", "A-2"])
 
 
-class StatusWatchDrain(MMTest):
-    def test_stale_busy_and_reconcile_orphan(self):
-        self.write_state(state(
-            [mission("A-1", "L1", "running"), mission("B-1", "L2", "running")],
-            [lane("L1", ["A-1"], "A-1", None, "s1"), lane("L2", ["B-1"], "B-1", None, "s2")]))
-        self.fake.on(["claude", "agents"], agents_json({"id": "s1", "sessionId": "uuid-s1", "status": "busy", "state": "working"}))
-        self.heartbeat("A-1", "testing", 90)
-        self.heartbeat("B-1", "implementing", 5)
-        code, out = self.mm("status")
-        self.assertIn("likely permission prompt", out)
-        self.assertIn("ORPHANED (session gone) → mm status --reconcile", out)
-        self.assertEqual(self.state()["missions"][1]["status"], "running")
-        self.mm("status", "--reconcile")
-        self.assertEqual(self.state()["missions"][1]["status"], "orphaned")
-
-    def test_stuck_with_limit(self):
-        self.write_state(state([mission("A-1", "L1", "running")], [lane("L1", ["A-1"], "A-1", None, "s1")]))
-        self.fake.on(["claude", "agents"], agents_json({"id": "s1", "sessionId": "uuid-s1", "status": "idle"}))
-        self.fake.on(["claude", "logs", "s1"], Result(0, "\x1b[31mYou've hit your usage limit · resets at 5pm\x1b[0m\n"))
-        self.heartbeat("A-1", "testing", 120)
-        code, out = self.mm("status")
-        self.assertIn("STUCK", out)
-        self.assertIn("LIMIT reset=5pm", out)
-
-    def test_watch_exits_on_existing_report_and_times_out(self):
-        self.write_state(state([], []))
-        code, out = self.mm("watch", "--timeout", "30", "--interval", "10")
-        self.assertIn("TIMEOUT", out)
-        self.report("A-1", "STATUS: merged\n")
-        code, out = self.mm("watch")
-        self.assertEqual(out.strip(), "REPORT A-1")
-
+class StatusDrain(MMTest):
     def test_drain_parks_waiting_limit_and_finishes(self):
         wt1, wt2 = self.worktree("L1"), self.worktree("L2")
         self.fake.on(["git", "-C", wt2, "status"], Result(0, "?? tmp.txt\n"))
@@ -278,10 +253,12 @@ class StatusWatchDrain(MMTest):
 
 class InitSetConfigGuard(MMTest):
     def plan(self, **over):
-        p = {"config": {"baseBranch": "staging", "delivery": "pr", "testCommand": "t"},
+        p = {"config": {"providers": ["prov"], "baseBranch": "staging", "delivery": "pr", "testCommand": "t"},
              "missions": [{"id": "K-1", "lane": "L1", "goal": "g"}, {"id": "K-2", "lane": "L1", "goal": "g", "blockedBy": ["K-1"]},
-                          {"id": "K-3", "lane": "L2", "goal": "g", "model": "claude-haiku-5-5"}]}
+                          {"id": "K-3", "lane": "L2", "goal": "g", "tier": "small"}]}
         p.update(over)
+        if not self.p("config.json").exists():
+            self.write_config(base_config())
         path = self.tmp / "plan.json"
         path.write_text(json.dumps(p), encoding="utf-8")
         return str(path)
@@ -295,7 +272,8 @@ class InitSetConfigGuard(MMTest):
         st = self.state()
         self.assertEqual([l["queue"] for l in st["lanes"]], [["K-1", "K-2"], ["K-3"]])
         self.assertEqual(st["config"]["review"]["selfTag"], "🤖 Claude:")
-        self.assertTrue(self.p("events", "L2", "done").is_dir())
+        self.assertEqual(st["config"]["testCommand"], "t")  # plan choice written to config.json
+        self.assertNotIn("config", json.loads(self.p("state.json").read_text(encoding="utf-8")))
         self.assertIn(".missions/", (self.repo / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
 
     def test_init_rejects_cross_lane_blocker_and_missing_base(self):
@@ -312,15 +290,28 @@ class InitSetConfigGuard(MMTest):
 
     def test_init_max_sessions(self):
         self.fake.on(["git", "ls-remote"], Result(0, "abc\trefs/heads/staging\n"))
-        cfg = {"baseBranch": "staging", "delivery": "pr", "testCommand": "t", "maxSessions": 0}
+        cfg = {"providers": ["prov"], "baseBranch": "staging", "delivery": "pr", "testCommand": "t", "maxSessions": 0}
         code, out = self.mm("init", "--plan", self.plan(config=cfg))
         self.assertEqual(code, 2)
-        self.assertIn("config.maxSessions must be a whole number >= 1", out)
+        self.assertIn("maxSessions must be a whole number >= 1", out)
         (self.repo / ".git" / "info").mkdir(parents=True)
         self.fake.on(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], Result(0, str(self.repo / ".git") + "\n"))
         code, out = self.mm("init", "--plan", self.plan(config={**cfg, "maxSessions": 5}))
         self.assertEqual(code, 0, out)
         self.assertEqual(self.state()["config"]["maxSessions"], 5)
+
+    def test_init_refuses_without_the_providers_answer(self):
+        self.write_config(base_config())  # a remembered choice in config.json does not count
+        code, out = self.mm("init", "--plan", self.plan(config={"baseBranch": "staging"}))
+        self.assertEqual(code, 2)
+        self.assertIn("ask the user which of t3code's available providers", out)
+        self.assertFalse(self.p("state.json").exists())
+
+    def test_init_rejects_models_on_unchosen_providers(self):
+        code, out = self.mm("init", "--plan", self.plan(config={"providers": ["other"]}))
+        self.assertEqual(code, 2)
+        for where in ("models.tiers.medium", "models.intake", "review.levels.standard"):
+            self.assertIn(f"{where}: provider prov is not in providers (other)", out)
 
     def test_set_abandon_unblocks(self):
         self.write_state(state([mission("K-1", "L1", "failed"), mission("K-2", "L1", "blocked", blockedBy=["K-1"])],
@@ -333,29 +324,34 @@ class InitSetConfigGuard(MMTest):
         self.assertEqual(st["lanes"][0]["queue"], ["K-2"])
         self.assertIn("unblocked: K-2", out)
 
-    def test_set_frontend_override(self):
+
+    def test_set_emulator_override_and_tier(self):
         self.write_state(state([mission("K-1", "L1", areas=["src/backend/Api"])], [lane("L1", ["K-1"])]))
-        self.assertFalse(S.is_frontend(self.state()["missions"][0]))
+        cfg = base_config()
+        self.assertFalse(S.needs_emulator(cfg, self.state()["missions"][0]))
         for value, want, derived in (("true", True, True), ("False", False, False), ("auto", None, False)):
-            code, out = self.mm("set", "K-1", f"frontend={value}")
+            code, out = self.mm("set", "K-1", f"emulator={value}")
             self.assertEqual(code, 0, out)
             m = self.state()["missions"][0]
-            self.assertEqual((m["frontend"], S.is_frontend(m)), (want, derived), value)
-        self.assertEqual(self.mm("set", "K-1", "frontend=maybe")[0], 2)
-
+            self.assertEqual((m["emulator"], S.needs_emulator(cfg, m)), (want, derived), value)
+        self.assertEqual(self.mm("set", "K-1", "emulator=maybe")[0], 2)
+        self.assertEqual(self.mm("set", "K-1", "tier=large")[0], 0)
+        self.assertEqual(self.mm("set", "K-1", "tier=huge")[0], 2)
     def test_set_rejects_unknown_field_and_status(self):
         self.write_state(state([mission("K-1", "L1")], [lane("L1", ["K-1"])]))
         self.assertEqual(self.mm("set", "K-1", "status=merged")[0], 2)
         self.assertEqual(self.mm("set", "K-1", "lane=L9")[0], 2)
 
+
     def test_config_types(self):
         self.write_state(state([], []))
-        self.assertEqual(self.mm("config", "review.timeoutMin=45", "delivery=push")[0], 0)
-        st = self.state()
-        self.assertEqual((st["config"]["review"]["timeoutMin"], st["config"]["delivery"]), (45, "push"))
+        self.assertEqual(self.mm("config", "review.maxRounds=9", "delivery=push")[0], 0)
+        cfg = self.config()
+        self.assertEqual((cfg["review"]["maxRounds"], cfg["delivery"]), (9, "push"))
         self.assertEqual(self.mm("config", "maxSessions=lots")[0], 2)
         self.assertEqual(self.mm("config", "delivery=fax")[0], 2)
-
+        self.assertEqual(self.mm("config", "--unset", "testCommand")[0], 2)  # required key
+        self.assertEqual(self.config()["testCommand"], "make test")
     def test_config_max_sessions(self):
         self.write_state(state([mission("A-1", "L1", "running"), mission("B-1", "L2", "running")],
                                [lane("L1", ["A-1"], "A-1"), lane("L2", ["B-1"], "B-1")]))
@@ -385,80 +381,165 @@ class InitSetConfigGuard(MMTest):
         self.assertIn("DRY", out)
         self.assertEqual(self.p("state.json").read_text(encoding="utf-8"), before)
         self.assertTrue(self.p("reports", "A-1.md").exists())
-        self.assertFalse(self.fake.called("claude", "stop"))
+
+
+class ConfigCommands(MMTest):
+    def init(self):
+        self.fake.on(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], Result(0, str(self.repo / ".git") + "\n"))
+        (self.repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.mm("config-init")[0], 0)
+        return self.config()
+
+    def test_init_puts_lane_folders_under_one_home_per_project(self):
+        with mock.patch.dict(os.environ, {"MM_HOME": "X:/mission-manager"}):
+            self.assertEqual(self.init()["worktreeRoot"], "X:/mission-manager/repo/worktrees")
+
+    def test_the_default_home_is_a_mission_manager_folder_on_the_system_drive(self):
+        with mock.patch.dict(os.environ, {"SystemDrive": "Q:"}), mock.patch.object(os, "name", "nt"), \
+                mock.patch.dict(os.environ, {"MM_HOME": ""}):
+            self.assertEqual(C.home().as_posix(), "Q:/mission-manager")
+
+    def test_check_warns_about_folders_a_temp_cleaner_may_empty(self):
+        self.write_config(base_config(worktreeRoot=str(Path(tempfile.gettempdir()) / "lanes")))
+        out = self.mm("config-check")[1]
+        self.assertIn("WARN worktreeRoot is inside the system temp folder", out)
+        self.write_config(base_config(worktreeRoot="X:/mission-manager/repo/worktrees"))
+        self.assertNotIn("WARN", self.mm("config-check")[1])
+
+    def test_init_template_then_check_lists_what_is_missing(self):
+        self.fake.on(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], Result(0, str(self.repo / ".git") + "\n"))
+        (self.repo / ".git" / "info").mkdir(parents=True)
+        self.assertEqual(self.mm("config-init")[0], 0)
+        self.assertEqual(self.mm("config-init")[0], 2)  # never overwrites
+        code, out = self.mm("config-check")
+        self.assertEqual(code, 1)
+        for want in ("baseBranch is empty", "testCommand is empty", "models.tiers.small: needs provider + model"):
+            self.assertIn(want, out)
+
+    def test_every_key_must_be_present(self):
+        cfg = base_config()
+        del cfg["emulator"]
+        self.write_config(cfg)
+        code, out = self.mm("config-check")
+        self.assertEqual(code, 1)
+        self.assertIn("emulator missing", out)
+
+    def test_valid_and_missing_instruction_file(self):
+        self.write_config(base_config())
+        self.assertEqual(self.mm("config-check")[0], 0)
+        self.write_config(base_config(workerInstructions=["NOPE.md"], conflictResolver="magic"))
+        out = self.mm("config-check")[1]
+        self.assertIn("no such file in repo: NOPE.md", out)
+        self.assertIn("conflictResolver must be null", out)
+
+    def test_review_skills_must_be_complete_and_exist(self):
+        ok = {"always": [], "folders": [], "auto": True}
+        for bad, want in (({"always": [], "auto": True}, "review.skills must be"), ([], "review.skills must be"),
+                          ({**ok, "always": "x"}, "review.skills must be"), ({**ok, "folders": [1]}, "review.skills must be"),
+                          ({**ok, "always": ["no/SKILL.md"]}, "review.skills.always: no such file: no/SKILL.md"),
+                          ({**ok, "folders": ["no-dir"]}, "review.skills.folders: no such folder: no-dir")):
+            self.write_config(base_config(review={"skills": bad}))
+            self.assertIn(want, self.mm("config-check")[1], bad)
+        skill = self.tmp / "SKILL.md"  # outside the repo: a skill installed for the user, given by full path
+        skill.write_text("x", encoding="utf-8")
+        self.write_config(base_config(review={"skills": {"always": [str(skill)], "folders": [str(self.tmp)],
+                                                        "auto": False}}))
+        self.assertEqual(self.mm("config-check")[0], 0)
+
+
+class Providers(MMTest):
+    def test_change_needs_every_entry_remapped_in_one_call(self):
+        self.write_state(state([], []))
+        self.assertEqual(self.mm("config", 'providers=["other"]')[0], 2)
+        self.assertEqual(self.config()["providers"], ["prov"])
+        self.assertEqual(self.mm("config", 'providers=["prov","other"]', "review.levels.deep.provider=other")[0], 0)
+        self.assertEqual(self.config()["review"]["levels"]["deep"]["provider"], "other")
+
+    def test_check_in_minutes_validated(self):
+        for bad in (0, -1, 5, "30", True):
+            self.write_config(base_config(checkInSeconds=bad))
+            self.assertIn("checkInSeconds must be null", self.mm("config-check")[1], bad)
+        self.write_config(base_config(checkInSeconds=None))
+        self.assertEqual(self.mm("config-check")[0], 0)
+
+    def test_empty_choice_is_invalid(self):
+        self.write_config(base_config(providers=[]))
+        code, out = self.mm("config-check")
+        self.assertEqual(code, 1)
+        self.assertIn("providers is empty", out)
 
 
 class Record(MMTest):
-    def test_dispatch_new_then_reuse_then_retire(self):
-        self.write_state(state([mission("K-1", "L1"), mission("K-2", "L1", blockedBy=["K-1"]),
-                                mission("K-3", "L1", model="claude-opus-5-5")], [lane("L1", ["K-1", "K-2", "K-3"])]))
-        code, out = self.mm("record", "K-2", "--session", "s1", "--uuid", "u1", "--model", "claude-sonnet-5-5")
-        self.assertEqual(code, 2)
-        self.assertIn("not ready for K-2", out)
-        code, out = self.mm("record", "K-1", "--session", "s1", "--uuid", "u1", "--model", "claude-sonnet-5-5",
-                            "--branch", "feat/K-1", "--worktree", "X:\\wt\\L1")
-        self.assertEqual(code, 0, out)
-        st = self.state()
-        self.assertEqual((st["missions"][0]["status"], st["missions"][0]["attempts"]), ("running", 1))
-        self.assertEqual((st["lanes"][0]["current"], st["lanes"][0]["worktree"]), ("K-1", "X:/wt/L1"))
-        self.report("K-1", MERGED_REPORT.format(pr=1, key="K-1", areas="x"))
-        self.mm("ingest")
-        code, out = self.mm("record", "K-2")  # reuse: same session
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.state()["lanes"][0]["session"]["missions"], ["K-1", "K-2"])
-        self.report("K-2", MERGED_REPORT.format(pr=2, key="K-2", areas="x"))
-        self.mm("ingest")
-        self.assertEqual(self.mm("record", "K-3", "--session", "s2", "--uuid", "u2", "--model", "claude-opus-5-5")[0], 2)
-        code, out = self.mm("record", "K-3", "--session", "s2", "--uuid", "u2", "--model", "claude-opus-5-5",
-                            "--retired", "model")
-        self.assertEqual(code, 0, out)
-        ln = self.state()["lanes"][0]
-        self.assertEqual(ln["sessionsUsed"][0]["retiredReason"], "model")
-        self.assertEqual(ln["session"]["short"], "s2")
+    def setUp(self):
+        super().setUp()
+        self.write_state(state([mission("K-1", "L1", "running"), mission("K-2", "L1")],
+                               [lane("L1", ["K-1", "K-2"], "K-1",
+                                     worker={"taskId": None, "threadId": None, "tier": "medium", "mission": "K-1"})]))
 
-    def test_refuses_when_draining_or_full(self):
-        self.write_state(state([mission("K-1", "L1")], [lane("L1", ["K-1"])], draining=True))
-        code, out = self.mm("record", "K-1", "--session", "s1", "--model", "claude-sonnet-5-5")
-        self.assertIn("draining", out)
+    def test_stores_ids(self):
+        code, out = self.mm("record", "K-1", "--thread", "th1")
+        self.assertEqual(code, 0, out)
+        worker = self.state()["lanes"][0]["worker"]
+        self.assertEqual(worker["threadId"], "th1")
+        self.assertIn("thread=th1", self.mm("status")[1])
 
-    def test_resumed(self):
-        self.write_state(state([mission("K-1", "L1", "waiting_user", question="q"), mission("K-2", "L1")],
-                               [lane("L1", ["K-1", "K-2"], "K-1", None, "s1")]))
-        code, out = self.mm("record", "K-1", "--resumed")
-        self.assertIn("waiting_user → running", out)
+    def test_launch_failure_keeps_slot_for_retry(self):
+        code, out = self.mm("record", "K-1", "--failed", "provider disabled")
+        self.assertEqual(code, 0, out)
         m = self.state()["missions"][0]
-        self.assertEqual(m["status"], "running")
-        self.assertNotIn("question", m)
-        self.assertEqual(self.mm("record", "K-2", "--resumed")[0], 2)
+        self.assertEqual(m["status"], "partial_retry")
+        self.assertIn("provider disabled", m["lastError"])
+
+    def test_refuses_without_pending_worker(self):
+        self.assertEqual(self.mm("record", "K-2", "--thread", "t")[0], 2)
+        self.assertEqual(self.mm("record", "K-1")[0], 2)
 
 
 class Migrate(MMTest):
-    def test_legacy_tree(self):
-        legacy = state([mission("K-9", "L3", blockedBy=["K-1"])], [])
-        legacy.pop("schemaVersion")
-        legacy.pop("doneKeys")
-        legacy["config"]["review"]["selfTag"] = "ðŸ¤– Claude:"
-        self.p("state.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
-        self.p("archive-2026-10-18.json").write_text(json.dumps(
-            {"archivedAt": "2026-10-18", "missions": [{"id": "K-1", "status": "merged"}]}), encoding="utf-8")
-        self.p("archive").mkdir()
-        self.p("archive", "K-1.md").write_text("STATUS: merged\n", encoding="utf-8")
-        self.p("reports", "decisions").mkdir(parents=True)
-        self.p("reports", "decisions", "K-9.2.md").write_text("x", encoding="utf-8")
+    def v2(self, status="pending"):
+        old = {"baseBranch": "dev", "delivery": "pr", "testCommand": "run", "maxSessions": 4, "draining": True,
+               "worktreeRoot": "X:/wts", "envFiles": ["a/.env"], "review": {"maxRounds": 12, "hookUrl": "secret"},
+               "jira": {"siteUrl": "https://x.atlassian.net", "doneOnMerge": "worker"}}
+        m = mission("K-9", "L3", status, frontend=True, session={"short": "s9"})
+        del m["tier"]
+        m["model"] = "claude-opus-5-5"
+        ln = {"id": "L3", "queue": ["K-9"], "current": None, "worktree": None, "eventsDir": "x",
+              "session": {"short": "s1"}, "sessionsUsed": [{"short": "s0"}], "missionsDone": [], "hold": None}
+        st = {"schemaVersion": 2, "source": {}, "config": old, "doneKeys": ["K-1"], "missions": [m], "lanes": [ln]}
+        self.p("state.json").write_text(json.dumps(st), encoding="utf-8")
+
+    def test_v2_to_v3_moves_config_out(self):
+        self.v2()
         code, out = self.mm("migrate")
         self.assertEqual(code, 0, out)
-        st = self.state()
-        self.assertEqual(st["schemaVersion"], 2)
-        self.assertEqual(st["doneKeys"], ["K-1"])
-        self.assertEqual(st["config"]["review"]["selfTag"], "🤖 Claude:")
-        self.assertEqual([l["id"] for l in st["lanes"]], ["L3"])
-        self.assertTrue(self.p("archived", "archive-2026-10-18.json").exists())
-        self.assertFalse(self.p("archive-2026-10-18.json").exists())
-        self.assertTrue(self.p("archived", "reports", "K-1.md").exists())
-        self.assertTrue(self.p("reports", "ingested", "K-9.2.needs_decision.md").exists())
+        raw = json.loads(self.p("state.json").read_text(encoding="utf-8"))
+        self.assertEqual((raw["schemaVersion"], raw["draining"], raw["doneKeys"]), (3, True, ["K-1"]))
+        self.assertNotIn("config", raw)
+        self.assertEqual((raw["missions"][0]["tier"], raw["missions"][0]["emulator"]), ("large", True))
+        self.assertNotIn("model", raw["missions"][0])
+        self.assertNotIn("session", raw["lanes"][0])
+        self.assertEqual(raw["lanes"][0]["workersUsed"], [{"short": "s0"}])
+        cfg = self.config()
+        self.assertEqual((cfg["baseBranch"], cfg["maxSessions"], cfg["review"]["maxRounds"]), ("dev", 4, 12))
+        self.assertNotIn("hookUrl", json.dumps(cfg))
+        self.assertEqual(cfg["jira"]["siteUrl"], "https://x.atlassian.net")
+        self.assertTrue(list(self.p("archived").glob("state-v2-*.json")))
         before = self.p("state.json").read_text(encoding="utf-8")
         self.mm("migrate")
         self.assertEqual(self.p("state.json").read_text(encoding="utf-8"), before)
+
+    def test_refuses_while_missions_in_flight(self):
+        self.v2("running")
+        before = self.p("state.json").read_text(encoding="utf-8")
+        code, out = self.mm("migrate")
+        self.assertEqual(code, 2)
+        self.assertIn("Drain them with the previous skill version", out)
+        self.assertEqual(self.p("state.json").read_text(encoding="utf-8"), before)
+
+    def test_old_state_refused_until_migrated(self):
+        self.v2()
+        code, out = self.mm("status")
+        self.assertIn("run mm migrate", out)
 
 
 class Utf8Console(MMTest):
@@ -472,11 +553,7 @@ class Utf8Console(MMTest):
         proc = subprocess.run([sys.executable, str(script), "status"], capture_output=True, env=env)
         out = proc.stdout.decode("utf-8")
         self.assertIn("επιλογή 🤖 option?", out)
-        self.assertIn("claude agents unavailable", out)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class Move(MMTest):
@@ -509,7 +586,6 @@ class Move(MMTest):
         code, out = self.mm("move", "A-2", "A-3", "--lane", "L9", "--new")
         self.assertEqual(code, 0, out)
         self.assertEqual(self.queues()["L9"], ["A-2", "A-3"])
-        self.assertTrue(self.p("events", "L9", "done").is_dir())
 
     def test_refusals(self):
         self.assertEqual(self.mm("move", "A-1", "--lane", "L2")[0], 2)             # running
@@ -528,7 +604,7 @@ class Add(MMTest):
     def setUp(self):
         super().setUp()
         st = state([mission("A-1", "L1", "running"), mission("A-2", "L1"), mission("B-1", "L2")],
-                   [lane("L1", ["A-1", "A-2"], "A-1", short="s1"), lane("L2", ["B-1"])])
+                   [lane("L1", ["A-1", "A-2"], "A-1", thread="s1"), lane("L2", ["B-1"])])
         st["doneKeys"] = ["Z-0"]
         self.write_state(st)
 
@@ -555,7 +631,7 @@ class Add(MMTest):
         self.assertIn("OK added 1 missions to lanes L1", out)
         st = self.state()
         ln = next(l for l in st["lanes"] if l["id"] == "L1")
-        self.assertEqual((ln["queue"], ln["current"], ln["session"]["short"]), (["A-1", "A-2", "A-3"], "A-1", "s1"))
+        self.assertEqual((ln["queue"], ln["current"], ln["worker"]["threadId"]), (["A-1", "A-2", "A-3"], "A-1", "s1"))
         self.assertEqual(next(m for m in st["missions"] if m["id"] == "A-1"), old)
         self.assertEqual(st["config"]["baseBranch"], "staging")
 
@@ -565,11 +641,10 @@ class Add(MMTest):
         self.assertEqual(code, 0, out)
         self.assertIn("WARN plan config ignored; run keeps its own (baseBranch differ)", out)
         self.assertIn("L5(new)", out)
-        self.assertTrue(self.p("events", "L5", "done").is_dir())
         st = self.state()
         self.assertEqual(st["config"]["baseBranch"], "staging")
         self.assertEqual(next(l for l in st["lanes"] if l["id"] == "L5")["queue"], ["C-1"])
-        self.assertEqual(next(m for m in st["missions"] if m["id"] == "C-1")["model"], "claude-sonnet-5-5")
+        self.assertEqual(next(m for m in st["missions"] if m["id"] == "C-1")["tier"], "medium")
 
     def test_blockers_done_keys_and_cross_lane(self):
         code, out = self.mm("add", "--plan", self.plan(
@@ -601,4 +676,8 @@ class Add(MMTest):
         self.assertEqual(code, 0, out)
         self.assertIn("DRY", out)
         self.assertEqual(self.p("state.json").read_text(encoding="utf-8"), before)
-        self.assertFalse(self.p("events", "L5").exists())
+        self.assertNotIn("L5", [l["id"] for l in self.state()["lanes"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

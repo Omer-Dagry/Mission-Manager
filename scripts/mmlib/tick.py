@@ -1,11 +1,11 @@
 """mm tick: one manager wake-up in a single call.
 
-scrub → status --reconcile → ingest (pending reports) → dispatch every dispatchable lane.
+scrub → status → ingest (pending reports) → dispatch every dispatchable lane.
 Each step prints its usual tagged lines; a dispatch failure is reported and the rest carry on.
 """
 from argparse import Namespace
 
-from . import dispatch, manager
+from . import dispatch, manager, watch
 from . import state as S
 from .out import MMError, emit
 
@@ -13,7 +13,7 @@ from .out import MMError, emit
 def cmd_tick(ctx, args):
     ctx.require_manager("tick")
     manager.cmd_scrub(ctx, args)
-    manager.cmd_status(ctx, Namespace(reconcile=True))
+    manager.cmd_status(ctx, args)
     code = manager.cmd_ingest(ctx, args) or 0
     if args.no_dispatch:
         return code
@@ -27,4 +27,5 @@ def cmd_tick(ctx, args):
         except MMError as e:
             emit("ERR", f"dispatch {key}: {e}")
             code = 1
+    watch.ensure(ctx)
     return code

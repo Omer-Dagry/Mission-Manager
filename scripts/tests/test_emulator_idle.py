@@ -2,12 +2,13 @@
 from datetime import timedelta
 from unittest import mock
 
-from helpers import NOW, MMTest, lane, mission, state
-from mmlib import clock, emulator, liveness, worker
+from helpers import NOW, MMTest, lane, mission, state, base_config, emulator_cfg
+from mmlib import clock, emulator, procs, worker
 from mmlib.fsio import dump_json
 from mmlib.run import Result
 
-ADB = emulator.adb_exe({})
+CFG = base_config()
+ADB = emulator.adb_exe(CFG)
 OURS = [[900, 1000.0]]
 
 
@@ -53,7 +54,7 @@ class Idle(MMTest):
         worker.last_use_path(self.ctx).write_text(clock.iso(NOW - timedelta(minutes=idle_min)), encoding="utf-8")
 
     def step(self):
-        return worker.reap_step(self.ctx, {})
+        return worker.reap_step(self.ctx, CFG)
 
     def kills(self):
         return self.fake.called(ADB)
@@ -104,25 +105,25 @@ class Idle(MMTest):
 
     def test_boot_records_ownership_and_starts_reaper_online_does_not_own(self):
         with mock.patch.object(emulator, "ensure", return_value=("emulator-5554", "online")):
-            worker.ensure_emulator(self.ctx, {}, "A-1")
+            worker.ensure_emulator(self.ctx, CFG, "A-1")
         self.assertFalse(worker.owned_path(self.ctx).exists())
         self.assertEqual(self.started, [])
         with mock.patch.object(emulator, "ensure", return_value=("emulator-5554", "booted")):
-            worker.ensure_emulator(self.ctx, {}, "A-1")
+            worker.ensure_emulator(self.ctx, CFG, "A-1")
         self.assertTrue(worker.owned_path(self.ctx).exists())
         self.assertEqual(self.started[-1][-2:], ["emulator", "reap"])
 
     def test_disabled_by_config(self):
         self.own(idle_min=60)
-        worker.start_reaper(self.ctx, {"emulatorIdleCloseMin": 0})
+        worker.start_reaper(self.ctx, base_config(emulator=emulator_cfg(idleCloseMin=0)))
         self.assertEqual(self.started, [])
-        self.assertEqual(worker.reap(self.ctx, {"emulatorIdleCloseMin": 0}), 0)
+        self.assertEqual(worker.reap(self.ctx, base_config(emulator=emulator_cfg(idleCloseMin=0))), 0)
         self.assertEqual(self.kills(), [])
 
 
 class Drivers(MMTest):
     def driven(self, name, cmdline):
-        table = liveness.ProcTable([(5, 1, name), (1, 0, "explorer.exe")], {5: 0.0, 1: 0.0}.get)  # live parent
+        table = procs.ProcTable([(5, 1, name), (1, 0, "explorer.exe")], {5: 0.0, 1: 0.0}.get)  # live parent
         with mock.patch.object(emulator, "_cmdlines", return_value={5: cmdline} if cmdline else {}):
             return emulator.device_driven(table)
 
@@ -144,12 +145,12 @@ class Drivers(MMTest):
     def test_logcat_left_by_a_dead_parent_is_ignored_but_not_a_live_one(self):
         line = "adb.exe -s emulator-5554 shell -x logcat -v time -T \'12-01 10:47:27.806\'"
         for rows, expected in (([(5, 99, "adb.exe")], False), ([(5, 99, "adb.exe"), (99, 1, "dart.exe")], True)):
-            table = liveness.ProcTable(rows, {5: 0.0, 99: 0.0}.get)
+            table = procs.ProcTable(rows, {5: 0.0, 99: 0.0}.get)
             with mock.patch.object(emulator, "_cmdlines", return_value={5: line}):
                 self.assertEqual(emulator.device_driven(table), expected, rows)
 
     def test_other_orphaned_device_commands_still_count(self):
-        table = liveness.ProcTable([(5, 99, "adb.exe")], {5: 0.0}.get)
+        table = procs.ProcTable([(5, 99, "adb.exe")], {5: 0.0}.get)
         with mock.patch.object(emulator, "_cmdlines", return_value={5: "adb.exe -s emulator-5554 shell input tap 1 1"}):
             self.assertTrue(emulator.device_driven(table))
 

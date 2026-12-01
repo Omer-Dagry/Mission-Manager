@@ -1,18 +1,20 @@
-"""Manager commands: init, add, status, watch, ingest, nudge, scrub, drain, set, move, config, migrate."""
+"""Manager commands: config-init/check, manager, init, add, status, sync, ingest, done, record, scrub, drain, set,
+move, config, migrate."""
 import contextlib
 import json
-import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
-from . import clock, emulator, heartbeat, liveness, reports, run, schedule, sessions
+from . import clock, emulator, heartbeat, limits, reports, run, schedule, t3, threads, watch
+from . import config as C
 from . import state as S
-from .fsio import FileLock, dump_json, load_json, move, move_tree, read_text, write_atomic
+from .fsio import FileLock, dump_json, load_json, move, read_text, write_atomic
 from .out import MMError, UsageError, emit, short, sub
 
-RUN_DIRS = ["reports", "reports/ingested", "status", "locks", "prompts", "logs", "archived"]
-NO_SESSION = {"short": None, "uuid": None, "model": None}
+RUN_DIRS = ["reports", "reports/ingested", "status", "locks", "prompts", "logs", "archived", "hooks"]
+NO_WORKER = {"threadId": None, "tier": None, "mission": None}
 
 
 # ---------- shared helpers ----------
@@ -41,17 +43,14 @@ def fwd(path):
     return str(path).replace("\\", "/")
 
 
-def ensure_dirs(ctx, lane_ids):
+def ensure_dirs(ctx):
     for d in RUN_DIRS:
         ctx.p(*d.split("/")).mkdir(parents=True, exist_ok=True)
-    for lid in lane_ids:
-        ctx.p("events", lid, "done").mkdir(parents=True, exist_ok=True)
 
 
-def new_lane(ctx, lid, queue):
+def new_lane(lid, queue):
     return {"id": lid, "queue": list(queue), "current": None, "worktree": None,
-            "eventsDir": fwd(ctx.p("events", lid)), "session": dict(NO_SESSION),
-            "sessionsUsed": [], "missionsDone": [], "hold": None}
+            "worker": dict(NO_WORKER), "workersUsed": [], "missionsDone": [], "hold": None}
 
 
 def pending_reports(ctx, settle=0):
@@ -63,27 +62,6 @@ def pending_reports(ctx, settle=0):
     files = [f for f in d.glob("*.md") if f.is_file() and not f.name.startswith(".")]
     files = [f for f in files if now - f.stat().st_mtime >= settle]
     return [(f.stem, f) for f in sorted(files, key=lambda f: f.stat().st_mtime)]
-
-
-def stop_session(ctx, sess, why):
-    short_id = (sess or {}).get("short")
-    if not short_id:
-        return
-    r = ctx.act(f"claude stop {short_id}", sessions.stop, short_id)
-    if r is not None and not r.ok and "not running" not in (r.err + r.out).lower():
-        emit("WARN", f"claude stop {short_id} ({why}): {short(r.err or r.out, 120)}")
-
-
-def retire_session(ctx, ln, reason, stop=True):
-    sess = ln.get("session") or {}
-    if sess.get("short"):
-        if stop:
-            stop_session(ctx, sess, reason)
-        r = ctx.act(f"claude rm {sess['short']}", sessions.rm, sess["short"])
-        if r is not None and not r.ok:
-            emit("WARN", f"claude rm {sess['short']}: {short(r.err or r.out, 120)}")
-        ln.setdefault("sessionsUsed", []).append({**sess, "retiredReason": reason})
-    ln["session"] = dict(NO_SESSION)
 
 
 def _norm(path):
@@ -114,11 +92,9 @@ def mounting_containers(wt):
 
 
 def release_worktree(ctx, ln, wt):
-    """Free what pins a lane worktree on Windows (delete then fails with 'permission denied'): the lane's session
-    (its cwd; `claude stop` is async) and containers bind-mounting dirs under it (the dev compose stack)."""
-    short_id = (ln.get("session") or {}).get("short")
-    if short_id and not ctx.dry and not sessions.stop_and_wait(short_id):
-        emit("WARN", f"{ln['id']}: session {short_id} still alive; worktree delete may fail")
+    """Opt-in (config.removeBindMountContainers): containers bind-mounting dirs under the worktree pin it on Windows."""
+    if not C.load(ctx).get("removeBindMountContainers"):
+        return
     for name, src in mounting_containers(wt):
         ctx.act(f"docker rm -f {name}", run.run, ["docker", "rm", "-f", name], timeout=120)
         emit("WARN", f"{ln['id']}: removed container {name} (bind-mounted {short(src, 80)}); volumes kept, "
@@ -126,8 +102,9 @@ def release_worktree(ctx, ln, wt):
 
 
 def sweep_leftovers(ctx, ln, wt):
-    """git dropped the worktree but the directory survived (a handle was open during the delete). Remove it when it
-    holds no files, is the lane's own directory, and git no longer lists it."""
+    """git dropped the worktree but the directory survived (a process, e.g. the worker's thread, still holds it open).
+    True when git no longer lists it, it is the lane's own directory and holds no files: the worktree is gone, and
+    the empty folder is removed now if the OS allows (dispatch reuses an empty one)."""
     git(ctx, "worktree", "prune")
     path = Path(wt)
     if not path.exists():
@@ -138,7 +115,9 @@ def sweep_leftovers(ctx, ln, wt):
     if any(p.is_file() for p in path.rglob("*")):
         return False
     ctx.act(f"remove leftover empty tree {wt}", shutil.rmtree, path, ignore_errors=True)
-    return ctx.dry or not path.exists()
+    if not ctx.dry and path.exists():
+        emit("WARN", f"{ln['id']}: empty folder {wt} is still held open by a process; left in place")
+    return True
 
 
 def remove_worktree(ctx, ln):
@@ -170,6 +149,45 @@ def remove_worktree(ctx, ln):
     return True
 
 
+def remove_reviewer_worktrees(ctx, keys):
+    """Remove the worktrees and branches t3code made for the reviewers of finished missions, found by the branch
+    name mm asked for. Never forced: uncommitted files or commits found on no remote keep both. Returns how many
+    went."""
+    if not keys:
+        return 0
+    listed = git(ctx, "worktree", "list", "--porcelain")
+    if not listed.ok:
+        return 0
+    ours = re.compile(r"mm/review-(?:%s)-\d+-\d{8}t\d{6}z" % "|".join(re.escape(k.lower()) for k in keys))
+    removed, path = 0, None
+    for line in listed.out.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+            continue
+        branch = line.removeprefix("branch refs/heads/")
+        if branch == line or not path or not ours.fullmatch(branch):
+            continue
+        if Path(path).exists():
+            dirty = dirty_lines(ctx, fwd(path))
+            if dirty is None or dirty:
+                emit("TODO", f"ask user: reviewer worktree {path} has uncommitted files, kept: "
+                             f"{short(' | '.join((dirty or ['status unreadable'])[:6]), 200)}")
+                continue
+        unsaved = git(ctx, "log", "--oneline", branch, "--not", "--remotes")
+        if not unsaved.ok or unsaved.out.strip():
+            emit("TODO", f"ask user: reviewer branch {branch} has commits on no remote, kept with {path}")
+            continue
+        r = ctx.act(f"git worktree remove {path}", git, ctx, "worktree", "remove", path)
+        if r is not None and not r.ok and not sweep_leftovers(ctx, {"id": Path(path).name}, path):
+            emit("WARN", f"reviewer worktree {path} not removed (mm scrub retries): {short(r.err, 160)}")
+            continue
+        r = ctx.act(f"git branch -D {branch}", git, ctx, "branch", "-D", branch)  # nothing on it is only local
+        if r is not None and not r.ok:
+            emit("WARN", f"reviewer branch {branch} not deleted: {short(r.err, 160)}")
+        removed += 1
+    return removed
+
+
 def refresh_blocked(st):
     """blocked → pending once every blocker is done."""
     done = S.done_keys(st)
@@ -183,27 +201,17 @@ def refresh_blocked(st):
 
 # ---------- init ----------
 
-def build_state(ctx, plan):
-    errs = []
-    cfg = S.deep_merge(S.defaults(), plan.get("config", {}))
-    if not cfg.get("worktreeRoot"):
-        cfg["worktreeRoot"] = fwd(ctx.repo.parent / f"{ctx.repo.name}-worktrees")
-    for k in ("baseBranch", "testCommand"):
-        if not cfg.get(k):
-            errs.append(f"config.{k} missing")
-    if cfg.get("delivery") not in ("pr", "push"):
-        errs.append("config.delivery must be pr | push")
-    if cfg.get("delivery") == "pr" and not cfg["review"].get("hookUrl"):
-        errs.append("config.review.hookUrl missing")
-    if cfg.get("workerModelDefault") not in S.MODELS:
-        errs.append(f"config.workerModelDefault not in {sorted(S.MODELS)}")
-    if not _lanes_ok(cfg.get("maxSessions")):
-        errs.append("config.maxSessions must be a whole number >= 1")
-    if cfg.get("maxTests") is not None and not _lanes_ok(cfg.get("maxTests")):
-        errs.append("config.maxTests must be null (unlimited) or a whole number >= 1")
+def merge_config(ctx, plan):
+    """config.json with the plan's config block (per-run choices: base, delivery, limits) laid over it."""
+    return S.deep_merge(C.load(ctx), plan.get("config", {}))
 
+
+def build_state(ctx, plan, cfg):
+    errs = C.validate(cfg, ctx.repo)
+    if errs:
+        raise UsageError(".missions/config.json invalid:\n  " + "\n  ".join(errs))
     done = list(plan.get("doneKeys", []))
-    missions = parse_missions(plan, cfg.get("workerModelDefault"), errs)
+    missions = parse_missions(plan, cfg, errs)
     queues = plan_queues(plan, missions, errs)
     by_id = {m["id"]: m for m in missions}
     for m in missions:
@@ -217,12 +225,12 @@ def build_state(ctx, plan):
                 errs.append(f"{m['id']}: blocker {b} must sit earlier in the same lane")
     if errs:
         raise UsageError("plan invalid:\n  " + "\n  ".join(errs))
-    return {"schemaVersion": S.SCHEMA, "source": plan.get("source", {}), "config": cfg,
+    return {"schemaVersion": S.SCHEMA, "source": plan.get("source", {}), "config": {**cfg, "draining": False},
             "doneKeys": done, "missions": missions,
-            "lanes": [new_lane(ctx, lid, q) for lid, q in queues.items()]}
+            "lanes": [new_lane(lid, q) for lid, q in queues.items()]}
 
 
-def parse_missions(plan, model_default, errs):
+def parse_missions(plan, cfg, errs):
     """Plan missions → state missions; per-mission problems go to errs."""
     missions, seen = [], set()
     for raw in plan.get("missions", []):
@@ -237,16 +245,16 @@ def parse_missions(plan, model_default, errs):
         m = {"id": key, "jira": raw.get("jira", key), "title": raw.get("title", ""),
              "goal": raw.get("goal", ""), "areas": list(raw.get("areas", [])),
              "blockedBy": list(raw.get("blockedBy", [])), "links": list(raw.get("links", [])),
-             "base": raw.get("base"), "model": raw.get("model") or model_default,
+             "base": raw.get("base"), "tier": raw.get("tier") or cfg["models"]["default"],
              "lane": raw.get("lane"), "status": "pending", "branch": None, "attempts": 0,
              "summary": None, "pr": None}
-        if raw.get("frontend") is not None:  # explicit override; absent = derived (S.is_frontend)
+        if raw.get("emulator") is not None:  # explicit override; absent = derived (S.needs_emulator)
             try:
-                m["frontend"] = S.parse_bool(raw["frontend"])
+                m["emulator"] = S.parse_bool(raw["emulator"])
             except UsageError as e:
-                errs.append(f"{key}: frontend {e}")
-        if m["model"] not in S.MODELS:
-            errs.append(f"{key}: model {m['model']!r} not in {sorted(S.MODELS)}")
+                errs.append(f"{key}: emulator {e}")
+        if m["tier"] not in cfg["models"]["tiers"]:
+            errs.append(f"{key}: tier {m['tier']!r} not in models.tiers ({', '.join(cfg['models']['tiers'])})")
         if not m["lane"]:
             errs.append(f"{key}: lane missing")
         if not str(m["goal"]).strip():
@@ -295,19 +303,26 @@ def cmd_init(ctx, args):
     ctx.require_manager("init")
     if ctx.state_path.exists():
         raise UsageError("state.json exists; use mm set / mm config")
-    st = build_state(ctx, load_json(args.plan))
-    base = st["config"]["baseBranch"]
+    plan = load_json(args.plan)
+    if not (plan.get("config") or {}).get("providers"):
+        raise UsageError("plan config.providers missing: ask the user which of t3code's available providers this run "
+                         "may use (orchestrator_capabilities), then put the answer in the plan's config block")
+    cfg = merge_config(ctx, plan)
+    st = build_state(ctx, plan, cfg)
+    base = cfg["baseBranch"]
     r = git(ctx, "ls-remote", "--heads", "origin", base)
     if not r.ok:
         raise MMError(f"git ls-remote failed: {short(r.err, 160)}")
     if not r.out.strip():
         raise MMError(f"base branch {base} not on origin; ask user to push it first")
-    ctx.act("create .missions dirs", ensure_dirs, ctx, [l["id"] for l in st["lanes"]])
+    ctx.act("create .missions dirs", ensure_dirs, ctx)
     ctx.act("add .missions/ to .git/info/exclude", add_exclude, ctx)
     with state_lock(ctx):
+        if plan.get("config"):
+            ctx.act("save config.json (plan choices applied)", C.save, ctx, cfg)
         S.save(ctx, st)
     emit("OK", f"state written: {len(st['lanes'])} lanes, {len(st['missions'])} missions, "
-               f"base={base}, delivery={st['config']['delivery']}")
+               f"base={base}, delivery={cfg['delivery']}")
     return 0
 
 
@@ -360,8 +375,8 @@ def cmd_add(ctx, args):
         st = S.load(ctx)
         cfg = st["config"]
         errs = []
-        model_default = cfg.get("workerModelDefault") or S.defaults().get("workerModelDefault")
-        missions = parse_missions(plan, model_default, errs)
+        C.require_valid(cfg, ctx.repo)
+        missions = parse_missions(plan, cfg, errs)
         queues = plan_queues(plan, missions, errs)
         errs += [f"bad lane id {lid!r} (letters, digits, - and _)" for lid in queues if not _LANE_ID.match(lid)]
         live, done_before, archived = {m["id"] for m in st.get("missions", [])}, S.done_keys(st), S.archived_ids(ctx)
@@ -407,14 +422,12 @@ def cmd_add(ctx, args):
         for lid, q in queues.items():
             ln = S.lane(st, lid)
             if ln is None:
-                st.setdefault("lanes", []).append(new_lane(ctx, lid, q))
+                st.setdefault("lanes", []).append(new_lane(lid, q))
                 added.append(f"{lid}(new)")
             else:
                 ln["queue"] = list(ln.get("queue", [])) + q
                 added.append(lid)
-        new_ids = [a[:-len("(new)")] for a in added if a.endswith("(new)")]
-        if new_ids:
-            ctx.act(f"create events/{','.join(new_ids)}", ensure_dirs, ctx, new_ids)
+        ctx.act("create .missions dirs", ensure_dirs, ctx)
         S.save(ctx, st)
     emit("OK", f"added {len(missions)} missions to lanes {','.join(added)} → mm next")
     return 0
@@ -422,215 +435,86 @@ def cmd_add(ctx, args):
 
 # ---------- status ----------
 
-STUCK_IDLE_MIN = 20  # idle session: every legit wait refreshes the heartbeat (test 60 s, queue 30 s, review re-arm 10 m)
+def review_state(ctx, key):
+    """status/<KEY>.review.json (written by worker review commands), or {}."""
+    path = ctx.p("status", f"{key}.review.json")
+    try:
+        return load_json(path) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def stale_thresholds(cfg):
-    """(busy, idle) last-activity ages in minutes (liveness.py: max of heartbeat, transcript mtime, running tool
-    shell). busy = staleBusyMin, else legacy review.timeoutMin + 15; idle/stopped = stuckIdleMin. Independent: a busy
-    session writes its transcript on every model step, an idle one only refreshes the heartbeat (review re-arm 10 m)."""
-    busy = cfg.get("staleBusyMin") or cfg.get("review", {}).get("timeoutMin", 30) + 15
-    return busy, cfg.get("stuckIdleMin") or STUCK_IDLE_MIN
-
-
-def liveness_probe(cfg):
-    return liveness.Probe(cfg.get("liveToolMaxMin") or liveness.LIVE_TOOL_MAX_MIN)
-
-
-def status_busy(ctx, st, ln, m, agents, pending, stale_after, reconcile, probe=None):
-    """stale_after = (busy, idle) minutes from stale_thresholds(); staleness = last activity (liveness.py)."""
-    key, status = m["id"], m.get("status")
+def status_busy(ctx, ln, m, pending):
+    key, status, lid = m["id"], m.get("status"), ln["id"]
     hb = heartbeat.read(ctx, key)
-    sess = ln.get("session") or {}
-    a = sessions.find(agents, sess) if agents is not None else None
-    lab = sessions.label(a) if agents is not None else "?"
-    hb_age = hb.age if hb and hb.time else clock.age_min(clock.parse_iso(m.get("dispatchedAt")))
-    age, via = hb_age, "hb"
-    if status == "running":
-        age, via = (probe or liveness.Probe()).activity(hb, sess, a, m.get("dispatchedAt"))
+    worker = ln.get("worker") or {}
+    age = hb.age if hb and hb.time else clock.age_min(clock.parse_iso(m.get("dispatchedAt")))
     pr = heartbeat.pr_number(ctx, key)
-    parts = [key, status] + ([hb.phase] if hb else []) + [f"fe={'yes' if S.is_frontend(m) else 'no'}"]
+    parts = [key, status] + ([hb.phase] if hb else [])
     parts += [f"pr={pr}"] if pr else []
-    parts.append(f"hb={round(hb_age)}m" if hb_age is not None else "hb=none")
-    if status == "running" and age is not None:
-        parts.append(f"act={round(age)}m via {via}")
-    if sess.get("short"):
-        parts.append(f"session={sess['short']} {lab}")
+    parts.append(f"hb={round(age)}m" if age is not None else "hb=none")
+    if worker.get("mission") == key:
+        parts.append(f"thread={worker.get('threadId') or 'unrecorded'}")
+    review = review_state(ctx, key)
+    if review.get("awaiting") and review.get("reviewer"):
+        parts.append(f"reviewer={review['reviewer'].get('thread') or 'unrecorded'}")
     line = " ".join(parts)
-    lid = ln["id"]
-
     if status == "waiting_user":
         emit(lid, f"{line} ASK: {short(m.get('question'), 300)} → mm resume {key} --kind decision --answer \"…\"")
-        return False
-    if status == "waiting_limit":
+    elif status == "waiting_limit":
         at = clock.parse_iso(m.get("resumeAt"))
         due = at is not None and at <= clock.now()
         when = m.get("resumeAt") or m.get("resumeHint") or "?"
         emit(lid, f"{line} resumeAt={when}" + (f" DUE → mm resume {key} --kind limit" if due else ""))
-        return False
-    if status == "partial_retry":
+    elif status == "partial_retry":
         emit(lid, f"{line} PARTIAL (not a usage limit): {short(m.get('lastError'), 200)} → mm resume {key} --kind retry")
-        return False
-    if status == "orphaned":
+    elif status == "orphaned":
         emit(lid, f"{line} ORPHANED → inspect worktree + PR before re-dispatch")
-        return False
-    if key in pending:
+    elif key in pending:
         emit(lid, f"{line} REPORT pending → mm ingest")
-        return False
-    if agents is not None and lab in ("gone", "failed"):
-        if reconcile:
-            m["status"] = "orphaned"
-        emit(lid, f"{line} ORPHANED (session {lab})" + ("" if reconcile else " → mm status --reconcile"))
-        return reconcile
-    busy_after, idle_after = stale_after
-    stale = age is None or age > (busy_after if lab in ("busy", "?") else idle_after)
-    if not stale:
-        emit(lid, line)
-    elif lab == "busy":
-        emit(lid, f"{line} STALE busy (no transcript/tool activity) → likely permission prompt or hang: "
-                  f"tell user `claude attach {sess.get('short')}`")
-    elif lab == "?":
-        emit(lid, f"{line} STALE (session state unknown)")
     else:
-        emit(lid, f"{line} STUCK → resume once: mm resume {key} --kind stuck")
-        if sess.get("short"):
-            tail = sessions.logs_tail(sess["short"], 40)
-            is_limit, reset = sessions.limit_hint(tail)
-            if is_limit:
-                sub(f"LIMIT reset={reset or '?'} → usage-limit row")
-            for l in tail[-12:]:
-                sub(short(l, 160))
-    return False
+        emit(lid, line)
 
 
 def cmd_status(ctx, args):
-    if args.reconcile:
-        ctx.require_manager("status --reconcile")
-    with state_lock(ctx) if args.reconcile else contextlib.nullcontext():
-        st = S.load(ctx)
-        cfg = st["config"]
-        stale_after = stale_thresholds(cfg)
-        probe = liveness_probe(cfg)
-        agents = sessions.agents()
-        if agents is None:
-            emit("WARN", "claude agents unavailable; session checks skipped")
-        wts = worktree_paths(ctx)
-        pending = {k for k, _ in pending_reports(ctx)}
-        emit("SLOTS", f"{S.slots_used(st)}/{cfg.get('maxSessions', 3)} "
-                      f"tests<={cfg.get('maxTests') or ('1' if cfg.get('serializeTests') else 'any')} "
-                      f"draining={'yes' if cfg.get('draining') else 'no'}"
-                      + (" tests=PAUSED (workers deliver to awaiting_tests, never merge)" if S.tests_paused(ctx) else ""))
-        changed = False
-        lane_ids = set()
-        for ln in st.get("lanes", []):
-            lid = ln["id"]
-            lane_ids.add(lid)
-            state_, key, detail = schedule.lane_next(st, ln)
-            if state_ == "busy":
-                changed |= status_busy(ctx, st, ln, S.mission(st, key), agents, pending, stale_after, args.reconcile,
-                                       probe)
-            elif state_ == "ready":
-                nm = S.mission(st, key) or {}
-                emit(lid, f"idle next={key} ready fe={'yes' if S.is_frontend(nm) else 'no'}")
-            elif state_ in ("blocked", "held"):
-                emit(lid, f"idle next={key} {state_} by {detail}")
-            elif state_ == "failed":
-                emit(lid, f"{key} FAILED: {short(detail, 200)}")
-            elif state_ == "missing":
-                emit("WARN", f"{lid}: {key} {detail}")
-            else:
-                emit(lid, "queue empty" + (f" (worktree kept: {ln.get('cleanup', 'present')})" if ln.get("worktree") else ""))
-            wt = ln.get("worktree")
-            if wt and wts is not None and Path(wt).resolve() not in wts:
-                emit("WARN", f"{lid} worktree not in git worktree list: {wt}")
-        for m in st.get("missions", []):
-            if m.get("lane") not in lane_ids:
-                emit("WARN", f"{m['id']} lane {m.get('lane')} not in lanes (mm migrate recreates it)")
-        awaiting = [m for m in st.get("missions", []) if m.get("status") == S.AWAITING_TESTS]
-        if awaiting:
-            emit("AWAITING", f"{len(awaiting)} tests deferred: " + " ".join(
-                f"{m['id']}#{(m.get('pr') or {}).get('number') or '-'}({m.get('lane')})" for m in awaiting)
-                + (" (tests paused)" if S.tests_paused(ctx)
-                   else " → tests back: mm resume <KEY> --kind decision --answer \"…\" (needs a slot + idle lane)"))
-        emit("REPORTS", f"pending={len(pending)}" + (f" {','.join(sorted(pending))} → mm ingest" if pending else ""))
-        emulator.warn_duplicates(cfg, agents)  # >1 qemu-system*: WARN only, never kills
-        if changed:
-            S.save(ctx, st)
-    return 0
-
-
-# ---------- watch ----------
-
-def cmd_watch(ctx, args):
-    """Exit on a pending report or timeout. --ingest applies reports first; --tick runs the whole manager wake-up."""
-    ctx.require_manager("watch")
-    elapsed = 0
-    seen = set()
-    _newly_stuck(ctx, seen)  # already stale at start: the last wake-up saw them, do not wake again for them
-    while True:
-        ready = pending_reports(ctx, settle=2)
-        if ready:
-            emit("REPORT", " ".join(k for k, _ in ready))
-            return _after_watch(ctx, args)
-        if elapsed and elapsed % 60 < args.interval:  # cheap heartbeat scan once a minute
-            stuck = _newly_stuck(ctx, seen)
-            if stuck:
-                emit("STUCK", " ".join(stuck) + ("" if args.tick else " → mm status"))
-                return _after_watch(ctx, args) if args.tick else 0
-        if elapsed >= args.timeout:
-            emit("TIMEOUT", f"{args.timeout // 60}m" + ("" if args.tick else " → mm status --reconcile"))
-            return _after_watch(ctx, args) if args.tick else 0
-        clock.sleep(args.interval)
-        elapsed += args.interval
-
-
-def _newly_stuck(ctx, seen):
-    """Running missions whose last activity (heartbeat, transcript, running tool; liveness.py) is past the
-    threshold for their session state (busy: staleBusyMin, else stuckIdleMin), not reported before. `seen` keeps
-    reported keys; fresh activity clears one."""
-    try:
-        st = S.load(ctx)
-    except (UsageError, OSError, ValueError):
-        return []
-    cfg = st.get("config", {})
-    busy_after, idle_after = stale_thresholds(cfg)
-    crossed = []  # cheap prefilter: a fresh heartbeat is fresh activity whatever the session does
-    for m in st.get("missions", []):
-        if m.get("status") != "running":
-            continue
-        hb = heartbeat.read(ctx, m["id"])
-        age = hb.age if hb and hb.time else clock.age_min(clock.parse_iso(m.get("dispatchedAt")))
-        if age is None or age <= min(busy_after, idle_after):
-            seen.discard(m["id"])
+    st = S.load(ctx)
+    cfg = st["config"]
+    wts = worktree_paths(ctx)
+    pending = {k for k, _ in pending_reports(ctx)}
+    emit("SLOTS", f"{S.slots_used(st)}/{cfg['maxSessions']} tests<={cfg.get('maxTests') or 'any'} "
+                  f"draining={'yes' if cfg.get('draining') else 'no'}"
+                  + (" tests=PAUSED (workers deliver to awaiting_tests, never merge)" if S.tests_paused(ctx) else ""))
+    lane_ids = set()
+    for ln in st.get("lanes", []):
+        lid = ln["id"]
+        lane_ids.add(lid)
+        state_, key, detail = schedule.lane_next(st, ln)
+        if state_ == "busy":
+            status_busy(ctx, ln, S.mission(st, key), pending)
+        elif state_ == "ready":
+            emit(lid, f"idle next={key} ready tier={(S.mission(st, key) or {}).get('tier')}")
+        elif state_ in ("blocked", "held"):
+            emit(lid, f"idle next={key} {state_} by {detail}")
+        elif state_ == "failed":
+            emit(lid, f"{key} FAILED: {short(detail, 200)}")
+        elif state_ == "missing":
+            emit("WARN", f"{lid}: {key} {detail}")
         else:
-            crossed.append((m, hb))
-    if not crossed:
-        return []
-    agents = sessions.agents()
-    if agents is None:
-        return []
-    probe = liveness_probe(cfg)
-    out = []
-    for m, hb in crossed:
-        key = m["id"]
-        sess = (S.lane(st, m.get("lane")) or {}).get("session") or {}
-        a = sessions.find(agents, sess)
-        age, _ = probe.activity(hb, sess, a, m.get("dispatchedAt"))
-        if age is None or age <= (busy_after if sessions.label(a) == "busy" else idle_after):
-            seen.discard(key)
-        elif key not in seen:
-            seen.add(key)
-            out.append(key)
-    return out
-
-
-def _after_watch(ctx, args):
-    if args.tick:
-        from . import tick
-        args.no_dispatch = False
-        return tick.cmd_tick(ctx, args)
-    if args.ingest:
-        return cmd_ingest(ctx, args)
+            emit(lid, "queue empty" + (f" (worktree kept: {ln.get('cleanup', 'present')})" if ln.get("worktree") else ""))
+        wt = ln.get("worktree")
+        if wt and wts is not None and Path(wt).resolve() not in wts:
+            emit("WARN", f"{lid} worktree not in git worktree list: {wt}")
+    for m in st.get("missions", []):
+        if m.get("lane") not in lane_ids:
+            emit("WARN", f"{m['id']} lane {m.get('lane')} not in lanes")
+    awaiting = [m for m in st.get("missions", []) if m.get("status") == S.AWAITING_TESTS]
+    if awaiting:
+        emit("AWAITING", f"{len(awaiting)} tests deferred: " + " ".join(
+            f"{m['id']}#{(m.get('pr') or {}).get('number') or '-'}({m.get('lane')})" for m in awaiting)
+            + (" (tests paused)" if S.tests_paused(ctx)
+               else " → tests back: mm resume <KEY> --kind decision --answer \"…\" (needs a slot + idle lane)"))
+    emit("REPORTS", f"pending={len(pending)}" + (f" {','.join(sorted(pending))} → mm ingest" if pending else ""))
+    emulator.warn_duplicates(cfg)  # >1 qemu-system*: WARN only, never kills
     return 0
 
 
@@ -655,13 +539,12 @@ def ingest_merged(ctx, st, m, f):
         m["areas"] = f["AREAS"]
     S.add_done(st, key)
     if ln:
-        stop_session(ctx, ln.get("session"), "merged")
         ln.setdefault("missionsDone", []).append(
             {"key": key, "pr": num, "summary": m["summary"], "areas": m.get("areas", [])})
     S.archive(ctx, missions=[m])
     S.remove_mission(st, key)
     freed = refresh_blocked(st)
-    line = f"{key} merged pr={num or '-'} rounds={rounds} → archived, session stopped"
+    line = f"{key} merged pr={num or '-'} rounds={rounds} → archived"
     if ln:
         if ln.get("queue"):
             nstate, nkey, ndet = schedule.lane_next(st, ln)
@@ -675,10 +558,12 @@ def ingest_merged(ctx, st, m, f):
         else:
             line += close_lane(ctx, st, ln)
     line += delete_local_branch(ctx, st, ln, m)
+    if remove_reviewer_worktrees(ctx, [key]):
+        line += "; reviewer worktree removed"
     emit("REPORT", line)
     if freed:
         sub(f"unblocked: {','.join(freed)}")
-    if st["config"].get("jira", {}).get("doneOnMerge") == "manager":
+    if (st["config"].get("jira") or {}).get("doneOnMerge") == "manager":
         emit("TODO", f"jira {key}: transition Done")
 
 
@@ -711,10 +596,8 @@ def close_lane(ctx, st, ln):
     lid = ln["id"]
     if not remove_worktree(ctx, ln):
         return f"; {lid} done, worktree kept"
-    retire_session(ctx, ln, "lane-done", stop=False)  # already stopped by ingest_merged
     S.archive(ctx, lanes=[ln])
     S.remove_lane(st, lid)
-    ctx.act(f"move events/{lid} → archived/events/{lid}", move_tree, ctx.p("events", lid), ctx.p("archived", "events", lid))
     return f"; {lid} done → worktree removed, lane archived"
 
 
@@ -722,9 +605,6 @@ def ingest_failed(ctx, st, m, f):
     key = m["id"]
     m["status"] = "failed"
     m["lastError"] = short(f.get("NOTES") or f.get("TESTS") or "no NOTES", 300)
-    ln = S.lane_of(st, key)
-    if ln:
-        stop_session(ctx, ln.get("session"), "failed")
     deps = S.dependents(st, key)
     for d in deps:
         dm = S.mission(st, d)
@@ -744,49 +624,37 @@ def ingest_decision(ctx, st, m, f):
     m["status"] = "waiting_user"
     m["decisions"] = m.get("decisions", 0) + 1
     m["question"] = f.get("QUESTION") or f.get("NOTES") or "?"
-    ln = S.lane_of(st, key)
-    if ln:
-        stop_session(ctx, ln.get("session"), "needs_decision")
     emit("REPORT", f"{key} needs_decision → ASK: {short(m['question'], 600)}")
     sub(f"after AskUserQuestion: mm resume {key} --kind decision --answer \"…\"")
 
 
-def ingest_partial(ctx, st, m, f):
-    """partial = usage-limit wait only with evidence (NOTES/TESTS/SUMMARY text, or the session log tail);
-    anything else (memory reaper, test lock, env down) → partial_retry: resume same session, kind retry."""
+def park_stopped(ctx, m, text, note):
+    """A worker stopped without finishing. Usage-limit evidence in text → waiting_limit, else partial_retry."""
     key = m["id"]
-    notes = f.get("NOTES") or ""
-    text = "\n".join(str(f.get(k) or "") for k in ("NOTES", "TESTS", "SUMMARY"))
-    ln = S.lane_of(st, key)
-    sess = (ln or {}).get("session") or {}
-    is_limit = bool(sessions.USAGE_LIMIT_RE.search(text))
-    log_hint, from_log = None, False
-    if not is_limit and sess.get("short"):
-        is_limit, log_hint = sessions.usage_limit_hint(sessions.logs_tail(sess["short"], 60))
-        from_log = True
-    if not is_limit:
+    if not limits.is_usage_limit(text):
         m["status"] = "partial_retry"
-        m["lastError"] = short("stopped early (partial, no usage limit): " + (notes or "no NOTES"), 300)
-        stop_session(ctx, sess, "partial")
-        emit("REPORT", f"{key} partial, not a usage limit → partial_retry (keeps slot): {short(notes, 200)}")
-        emit("TODO", f"mm resume {key} --kind retry (same session; it reruns what was left)")
+        m["lastError"] = short("stopped early (no usage limit): " + (note or "no detail"), 300)
+        emit("REPORT", f"{key} stopped early, not a usage limit → partial_retry (keeps slot): {short(note, 200)}")
+        emit("TODO", f"mm resume {key} --kind retry")
         return
+    at = clock.parse_iso(note)
+    hint = limits.reset_hint(text)
     m["status"] = "waiting_limit"
-    at = clock.parse_iso(notes)
-    hint = None
-    m_reset = sessions.RESET_RE.search(notes)
-    if m_reset:
-        hint = m_reset.group(1).strip()
-    if not at and not hint:
-        hint = log_hint
-    if not at and not hint and not from_log and sess.get("short"):
-        _, hint = sessions.limit_hint(sessions.logs_tail(sess["short"], 60))
     m["resumeAt"] = clock.iso(at) if at else None
     m["resumeHint"] = hint
-    stop_session(ctx, sess, "usage limit")
-    emit("REPORT", f"{key} partial (usage limit) → waiting_limit resumeAt={m['resumeAt'] or hint or '?'}; after reset: mm resume {key} --kind limit")
-    if not at and not hint:
-        emit("TODO", f"ask user: when does the usage limit for {key}'s session reset? then mm set {key} resumeAt=<iso>")
+    emit("REPORT", f"{key} usage limit → waiting_limit resumeAt={m['resumeAt'] or hint or '?'}; "
+                   f"after reset: mm resume {key} --kind limit")
+    if at or hint:
+        emit("TODO", f"after the reset (mm watch, or mm sync, says DUE once resumeAt passes): "
+                     f"mm resume {key} --kind limit (same thread, context kept)")
+    else:
+        emit("TODO", f"ask user: when does the usage limit for {key}'s worker reset? then mm set {key} resumeAt=<iso>")
+
+
+def ingest_partial(ctx, st, m, f):
+    """partial = usage-limit wait only with evidence in NOTES/TESTS/SUMMARY; anything else → partial_retry."""
+    text = "\n".join(str(f.get(k) or "") for k in ("NOTES", "TESTS", "SUMMARY"))
+    park_stopped(ctx, m, text, f.get("NOTES") or "")
 
 
 def park_worktree(ctx, st, ln, m):
@@ -814,7 +682,7 @@ def park_worktree(ctx, st, ln, m):
 
 
 def ingest_awaiting(ctx, st, m, f):
-    """awaiting_tests (tests paused by the owner): PR open, review fixed except 'tests not run'. Park it: session
+    """awaiting_tests (tests paused by the owner): PR open, review fixed except 'tests not run'. Park it: worker
     stopped (kept on the mission for the later resume), branch/PR/lane kept, Jira untouched, not done (dependents
     wait), no slot, no area hold; the lane moves on to its next mission."""
     key = m["id"]
@@ -828,14 +696,13 @@ def ingest_awaiting(ctx, st, m, f):
         m["areas"] = f["AREAS"]
     if f.get("NOTES"):
         m["awaitingNotes"] = short(f["NOTES"], 300)
-    line = f"{key} awaiting_tests pr={num or '-'} → parked (session stopped, branch + PR kept, Jira untouched)"
+    line = f"{key} awaiting_tests pr={num or '-'} → parked (branch + PR kept, ticket untouched)"
     if ln:
-        sess = ln.get("session") or {}
-        stop_session(ctx, sess, "awaiting_tests")
-        if sess.get("short"):
-            m["session"] = dict(sess)  # restored by mm resume; the lane's next mission gets a fresh session
-            ln.setdefault("sessionsUsed", []).append({**sess, "retiredReason": "awaiting_tests"})
-        ln["session"] = dict(NO_SESSION)
+        worker = ln.get("worker") or {}
+        if worker.get("threadId"):
+            m["worker"] = dict(worker)  # restored by mm resume; the lane's next mission gets a fresh worker
+            ln.setdefault("workersUsed", []).append({**worker, "retiredReason": "awaiting_tests"})
+        ln["worker"] = dict(NO_WORKER)
         if ln.get("current") == key:
             ln["current"] = None
         ln["hold"] = None
@@ -862,7 +729,6 @@ def cmd_ingest(ctx, args):
         if not items:
             emit("OK", "no pending reports")
             return 0
-        merged = []
         for key, path in items:
             try:
                 fields = reports.parse(read_text(path))
@@ -880,69 +746,10 @@ def cmd_ingest(ctx, args):
                     continue
             else:
                 HANDLERS[fields["STATUS"]](ctx, st, m, fields)
-                if fields["STATUS"] == "merged":
-                    merged.append(key)
                 S.save(ctx, st)
             dst = ctx.p("reports", "ingested", f"{key}.{next_ingest_index(ctx, key)}.{fields['STATUS']}.md")
             ctx.act(f"move reports/{path.name} → reports/ingested/{dst.name}", move, path, dst)
-        if merged:
-            nudge(ctx, st, merged)
     return code
-
-
-# ---------- nudge ----------
-
-def mergeable(ctx, pr):
-    val = None
-    for attempt in range(4):
-        r = run.run(["gh", "pr", "view", str(pr), "--json", "mergeable"], cwd=ctx.repo, timeout=60)
-        val = None
-        if r.ok:
-            try:
-                val = json.loads(r.out).get("mergeable")
-            except json.JSONDecodeError:
-                pass
-        if val in ("MERGEABLE", "CONFLICTING"):
-            return val
-        if attempt < 3:
-            clock.sleep(5)  # GitHub computes mergeable lazily right after a sibling merge
-    return val
-
-
-def nudge(ctx, st, merged_keys):
-    reason = f"{', '.join(merged_keys)} merged" if merged_keys else "base moved"
-    checked = conflicts = 0
-    for ln in st.get("lanes", []):
-        key = ln.get("current")
-        m = S.mission(st, key) if key else None
-        if not m or m.get("status") not in S.IN_FLIGHT:
-            continue
-        pr = heartbeat.pr_number(ctx, key)
-        if not pr:
-            continue
-        checked += 1
-        val = mergeable(ctx, pr)
-        if val == "CONFLICTING":
-            conflicts += 1
-            evdir = ctx.p("events", ln["id"])
-            if any(evdir.glob("rebase-*.json")):
-                emit("NUDGE", f"{ln['id']} {key} pr={pr} conflicting (rebase event already queued)")
-                continue
-            path = evdir / f"rebase-{clock.stamp()}.json"
-            ctx.act(f"write events/{ln['id']}/{path.name}", dump_json, path, {"type": "rebase", "reason": reason})
-            emit("NUDGE", f"{ln['id']} {key} pr={pr} conflicting → rebase event written")
-        elif val != "MERGEABLE":
-            emit("WARN", f"{ln['id']} {key} pr={pr} mergeable={val or 'error'} after retries; re-check later: mm nudge")
-    if checked == 0:
-        emit("NUDGE", "no in-flight PRs")
-    elif conflicts == 0:
-        emit("NUDGE", f"checked {checked} PRs, no conflicts")
-
-
-def cmd_nudge(ctx, args):
-    ctx.require_manager("nudge")
-    nudge(ctx, S.load(ctx), [args.merged] if args.merged else [])
-    return 0
 
 
 # ---------- scrub ----------
@@ -955,7 +762,7 @@ def _log_key(name):
     return name.split("-test-")[0]
 
 
-def archive_files(ctx, live_keys, live_lanes):
+def archive_files(ctx, live_keys):
     moved = deleted = 0
     for src, dst, keyfn in (("reports/ingested", "reports", _dot_key), ("status", "status", _dot_key),
                             ("prompts", "prompts", _dot_key)):
@@ -977,12 +784,6 @@ def archive_files(ctx, live_keys, live_lanes):
                         pass
                 ctx.act(f"delete logs/{f.name}", _unlink_log)
                 deleted += 1
-    events = ctx.p("events")
-    if events.is_dir():
-        for d in sorted(events.iterdir()):
-            if d.is_dir() and d.name not in live_lanes:
-                moved += ctx.act(f"move events/{d.name} → archived/events/", move_tree, d,
-                                 ctx.p("archived", "events", d.name)) or 0
     return moved, deleted
 
 
@@ -1001,6 +802,8 @@ def scrub(ctx, st):
             gone.append(m)
     for m in gone:
         S.remove_mission(st, m["id"])
+    if remove_reviewer_worktrees(ctx, sorted(S.done_keys(st))):  # retry: one held open or kept earlier
+        emit("OK", "removed leftover reviewer worktrees")
     wts = worktree_paths(ctx)
     lanes_gone = []
     for ln in list(st.get("lanes", [])):
@@ -1008,9 +811,7 @@ def scrub(ctx, st):
             continue
         wt = ln.get("worktree")
         if wt and (wts is None or Path(wt).resolve() in wts):
-            if ln.get("cleanup") == "remove-failed" and remove_worktree(ctx, ln):
-                retire_session(ctx, ln, "lane-done")
-            else:
+            if not (ln.get("cleanup") == "remove-failed" and remove_worktree(ctx, ln)):
                 emit("WARN", f"{ln['id']} done but worktree still present ({wt}); kept")
                 continue
         lanes_gone.append(ln)
@@ -1022,7 +823,7 @@ def scrub(ctx, st):
             if holder.pop(k, None) is not None:
                 dropped.append(k)
     live_keys = {m["id"] for m in st.get("missions", [])}
-    moved, deleted = archive_files(ctx, live_keys, {l["id"] for l in st.get("lanes", [])})
+    moved, deleted = archive_files(ctx, live_keys)
     msg = f"scrubbed {len(gone)} missions, {len(lanes_gone)} lanes"
     if gone or lanes_gone:
         msg += f" → archived/archive-{clock.today()}.json"
@@ -1073,7 +874,7 @@ def handoff(st, dirty):
         elif s == "partial_retry":
             attention.append(f"- {m['id']}: stopped early ({short(m.get('lastError'), 160)}); mm resume {m['id']} --kind retry")
         elif s == "orphaned":
-            attention.append(f"- {m['id']}: orphaned session; inspect worktree + PR")
+            attention.append(f"- {m['id']}: orphaned worker; inspect worktree + PR")
         elif s == S.AWAITING_TESTS:
             attention.append(f"- {m['id']}: awaiting tests (PR #{(m.get('pr') or {}).get('number') or '?'}, never "
                              f"merged untested); tests back → mm resume {m['id']} --kind decision --answer \"…\"")
@@ -1101,19 +902,17 @@ def drain_finish(ctx):
         for ln in st.get("lanes", []):
             cur = S.mission(st, ln.get("current")) if ln.get("current") else None
             if cur and cur.get("status") == "waiting_limit":
-                continue  # parked: keeps session + worktree for the resume
+                continue  # parked: keeps worker + worktree for the resume
             wt = ln.get("worktree")
             if not remove_worktree(ctx, ln):
                 dirty.append((ln["id"], dirty_lines(ctx, wt) or [ln.get("cleanup", "remove failed")]))
                 continue
-            retire_session(ctx, ln, "drain")
-            evdir = ctx.p("events", ln["id"])
-            for f in list(evdir.glob("*.json")) + list(evdir.glob("*.tmp")) + list((evdir / "done").glob("*")):
-                if f.is_file():
-                    ctx.act(f"delete events/{ln['id']}/{f.name}", f.unlink)
         scrub(ctx, st)
         st["config"]["draining"] = False
         S.save(ctx, st)
+    ctx.act("stop the watcher", watch.stop, ctx)
+    emit("TODO", "if this run has an \"mm check-in\" scheduled task, delete it (list_scheduled_tasks, "
+                 "delete_scheduled_task)")
     emit("HANDOFF", "paste below as-is")
     print(handoff(st, dirty), flush=True)
     return 0
@@ -1138,60 +937,7 @@ def cmd_drain(ctx, args):
     return drain_finish(ctx)
 
 
-# ---------- record (dispatch / resume bookkeeping) ----------
-
-RETIRE_REASONS = ("unconnected", "model", "context", "failed")
-
-
-def record_dispatch(ctx, st, key, session=None, uuid=None, model=None, branch=None, worktree=None,
-                    retired=None, force=False):
-    """Mark KEY running in its lane with the given session. Shared with `mm dispatch` (phase 2)."""
-    m = S.mission(st, key)
-    if m is None:
-        raise UsageError(f"no mission {key}")
-    ln = S.lane_of(st, key)
-    if ln is None:
-        raise UsageError(f"{key}: lane {m.get('lane')} not in state")
-    cfg = st["config"]
-    if not force:
-        if cfg.get("draining"):
-            raise UsageError("draining: no new dispatches (mm drain off first)")
-        nstate, nkey, detail = schedule.lane_next(st, ln)
-        if (nstate, nkey) != ("ready", key):
-            raise UsageError(f"{ln['id']} not ready for {key}: {nstate} {nkey or ''} {detail}".strip())
-        if S.slots_used(st) >= cfg.get("maxSessions", 3):
-            raise UsageError(f"slots full ({S.slots_used(st)}/{cfg.get('maxSessions', 3)})")
-    if model and model not in S.MODELS:
-        raise UsageError(f"model must be one of {sorted(S.MODELS)}")
-    old = ln.get("session") or {}
-    if session and old.get("short") and old["short"] != session:
-        if retired not in RETIRE_REASONS:
-            raise UsageError(f"lane has session {old['short']}: pass --retired {'|'.join(RETIRE_REASONS)}")
-        ln.setdefault("sessionsUsed", []).append({**old, "retiredReason": retired})
-        ln["session"] = dict(NO_SESSION)
-    if session:
-        cur = ln.get("session") or {}
-        same = cur.get("short") == session
-        ln["session"] = {"short": session, "uuid": uuid or (cur.get("uuid") if same else None),
-                         "model": model or (cur.get("model") if same else None) or m.get("model"),
-                         "missions": (cur.get("missions", []) if same else []) + [key]}
-    elif not (ln.get("session") or {}).get("short"):
-        raise UsageError("lane has no session: pass --session/--uuid/--model")
-    else:
-        ln["session"].setdefault("missions", []).append(key)
-    if ln["session"].get("model") and ln["session"]["model"] != m.get("model"):
-        emit("WARN", f"session model {ln['session']['model']} ≠ mission model {m.get('model')} (reuse rule 2)")
-    m["status"] = "running"
-    m["attempts"] = m.get("attempts", 0) + 1
-    m["dispatchedAt"] = clock.iso()
-    if branch:
-        m["branch"] = branch
-    ln["current"] = key
-    if worktree:
-        ln["worktree"] = fwd(worktree)
-    ln["hold"] = None
-    return m, ln
-
+# ---------- record / done (t3code bookkeeping) ----------
 
 def record_resume(st, key):
     m = S.mission(st, key)
@@ -1199,7 +945,7 @@ def record_resume(st, key):
         raise UsageError(f"no mission {key}")
     was = m.get("status")
     if was not in ("waiting_user", "waiting_limit", "partial_retry", "failed", "orphaned", S.AWAITING_TESTS):
-        raise UsageError(f"{key} is {was}; --resumed needs waiting_user | waiting_limit | partial_retry | failed | "
+        raise UsageError(f"{key} is {was}; resume needs waiting_user | waiting_limit | partial_retry | failed | "
                          "orphaned | awaiting_tests")
     if was == "failed":
         m["attempts"] = m.get("attempts", 0) + 1
@@ -1215,32 +961,222 @@ def record_resume(st, key):
 
 
 def cmd_record(ctx, args):
+    """Store the thread id t3_thread_launch returned, or that a launch / send failed."""
     ctx.require_manager("record")
+    if bool(args.thread) == bool(args.failed):
+        raise UsageError("pass exactly one of --thread <threadId> or --failed \"<error>\"")
     with state_lock(ctx):
         st = S.load(ctx)
-        if args.resumed:
-            was = record_resume(st, args.key)
+        m = S.mission(st, args.key)
+        ln = S.lane_of(st, args.key)
+        if m is None or ln is None:
+            raise UsageError(f"no mission {args.key}")
+        worker = ln.get("worker") or {}
+        if ln.get("current") != args.key or worker.get("mission") != args.key:
+            raise UsageError(f"{args.key} has no pending worker in {ln['id']}: dispatch or resume it first")
+        if args.failed:
+            m["status"] = "partial_retry"
+            m["lastError"] = short(f"worker launch or send failed: {args.failed}", 300)
             S.save(ctx, st)
-            emit("OK", f"{args.key}: {was} → running")
+            emit("OK", f"{args.key}: call failed → partial_retry; fix the cause, then mm resume {args.key} --kind retry")
             return 0
-        m, ln = record_dispatch(ctx, st, args.key, args.session, args.uuid, args.model, args.branch,
-                                args.worktree, args.retired, args.force)
+        worker["threadId"] = args.thread
+        ln["worker"] = worker
         S.save(ctx, st)
-    emit("OK", f"{args.key} running in {ln['id']} session={ln['session']['short']} "
-               f"model={ln['session']['model']} attempt={m['attempts']}")
+    emit("OK", f"{args.key} worker recorded thread={args.thread}")
     return 0
+
+
+def cmd_manager(ctx, args):
+    """Which t3code thread manages this run: workers and the intake reviewer message it when they finish."""
+    ctx.require_manager("manager")
+    if args.thread:
+        ctx.act("record manager thread", threads.set_manager, ctx, args.thread)
+    emit("OK", f"manager thread {args.thread or threads.manager_id(ctx)}")
+    return 0
+
+
+STALL_LIMIT = 3
+
+
+def lane_threads(ctx, ln, key):
+    """(worker thread, reviewer thread being waited on) of the lane's current mission."""
+    worker = ln.get("worker") or {}
+    review = review_state(ctx, key)
+    return (worker.get("threadId") if worker.get("mission") == key else None,
+            (review.get("reviewer") or {}).get("thread") if review.get("awaiting") else None)
+
+
+def running_threads(ctx, st, pending):
+    """Every thread sync will have to judge."""
+    out = []
+    for ln in st.get("lanes", []):
+        key = ln.get("current")
+        m = S.mission(st, key) if key else None
+        if m and key not in pending and m.get("status") == "running":
+            wid, rid = lane_threads(ctx, ln, key)
+            out += [wid, rid] if wid else []
+    return [t for t in out if t]
+
+
+def look_up(ctx, ids):
+    """{thread: {status, run}} for every thread the t3 CLI can answer for. One list of the repo's project covers
+    them; only a thread outside it (another project) costs a call of its own."""
+    if not ids:
+        return {}
+    try:
+        listed = t3.project_threads(Path(ctx.repo).resolve().as_posix())
+    except t3.Failed:
+        listed = {}
+    found = {}
+    for thread in ids:
+        try:
+            info = listed.get(thread) or t3.info(thread)
+        except t3.Failed:
+            continue
+        if info["status"] in threads.ACTIVE + threads.STOPPED:
+            found[thread] = info
+    return found
+
+
+def judge(ctx, st, pending, seen, listed):
+    """What each running mission needs, as findings {kind, key, text, send, stalled, threads}. `seen` =
+    {thread: status}. `listed`: a thread without a status is one to look up (CHECK) rather than one the caller left
+    out (MISSING). `send` = (who, thread, message) when a message to that thread is all it takes; `stalled` = its
+    threads stopped (counts toward STALL_LIMIT). Changes nothing."""
+    def found(kind, key, text, send=None, stalled=False, ids=()):
+        return {"kind": kind, "key": key, "text": text, "send": send, "stalled": stalled,
+                "threads": [t for t in ids if t]}
+
+    out = []
+    for ln in st.get("lanes", []):
+        key = ln.get("current")
+        m = S.mission(st, key) if key else None
+        if not m:
+            continue
+        if key in pending:
+            out.append(found("REPORT", key, f"{key} report pending → mm done {key}"))
+            continue
+        if m.get("status") == "waiting_limit":
+            at = clock.parse_iso(m.get("resumeAt"))
+            if at and at <= clock.now():
+                out.append(found("DUE", key, f"{key} usage limit reset → mm resume {key} --kind limit"))
+            continue
+        if m.get("status") != "running":
+            continue
+        wid, rid = lane_threads(ctx, ln, key)
+        if not wid:
+            out.append(found("STOPPED", key, f"{key} no worker thread recorded → t3_thread_list titleContains "
+                             f"\"mm {ln['id']} {key}\": found → mm record {key} --thread <id>; none → "
+                             f"mm record {key} --failed \"launch lost\""))
+            continue
+        ids = (wid, rid)
+        if any(t and t not in seen for t in ids):
+            if listed:
+                out.append(found("CHECK", key, f"{key} worker={wid}" + (f" reviewer={rid}" if rid else ""), ids=ids))
+            else:
+                missing = ", ".join(t for t in ids if t and t not in seen)
+                out.append(found("MISSING", key, f"{key}: no status given for {missing}"))
+        elif seen[wid] in threads.ACTIVE:
+            out.append(found("OK", key, f"{key} worker {seen[wid]}"))
+        elif rid and seen[rid] in threads.ACTIVE:
+            out.append(found("OK", key, f"{key} waiting on its reviewer ({seen[rid]})"))
+        elif rid and seen[rid] in ("interrupted", "failed", "cancelled"):
+            out.append(found("STOPPED", key, f"{key} reviewer {seen[rid]} → continue the SAME reviewer thread:",
+                             (f"{key}-reviewer", rid, "Your review stopped before you finished (usage limit, restart "
+                              "or interrupt). Your context is intact: continue from where you stopped and finish the "
+                              "protocol, including the final message to the worker thread."), True, ids))
+        elif rid:
+            out.append(found("STOPPED", key, f"{key} reviewer finished but the worker was not woken:",
+                             (key, wid, f"Your reviewer's turn ended. Run: MM review check {key} and continue your "
+                              "review loop."), True, ids))
+        elif seen[wid] == "failed":
+            out.append(found("STOPPED", key, f"{key} worker failed → read its error (t3_thread_read), then "
+                             f"mm done {key} --error \"<error text>\"", stalled=True, ids=ids))
+        else:
+            out.append(found("STOPPED", key, f"{key} worker {seen[wid]} without a report → mm resume {key} --kind "
+                             "stuck (same thread, context kept)", stalled=True, ids=ids))
+    return out
+
+
+def count_stall(m, finding):
+    """Count one more stop in a row; past STALL_LIMIT the finding becomes a question for the user."""
+    m["stalls"] = m.get("stalls", 0) + 1
+    if m["stalls"] <= STALL_LIMIT:
+        return finding
+    key = finding["key"]
+    return {**finding, "kind": "ASK", "send": None,
+            "text": f"{key} stopped {m['stalls']} times in a row → read its thread (t3_thread_read), tell the user "
+                    "why and ask how to continue"}
+
+
+def cmd_sync(ctx, args):
+    """Find work that stopped without telling anyone. No arguments: mm looks the statuses up itself (t3 CLI) and
+    continues what it can; threads it cannot look up are listed for the agent. With `threadId=status` pairs (from
+    t3_thread_list): judge those. Changes nothing except a per-mission stall counter."""
+    ctx.require_manager("sync")
+    seen = {}
+    for pair in args.pairs:
+        thread, sep, status = pair.rpartition("=")
+        if not sep or status not in threads.ACTIVE + threads.STOPPED:
+            raise UsageError(f"bad pair {pair!r}: threadId=status, status one of "
+                             f"{', '.join(threads.ACTIVE + threads.STOPPED)}")
+        seen[thread] = status
+    pending = {k for k, _ in pending_reports(ctx)}
+    if not args.pairs:  # before the lock: each lookup is a CLI call
+        found = look_up(ctx, running_threads(ctx, S.load(ctx), pending))
+        seen = {thread: info["status"] for thread, info in found.items()}
+    wanted = []
+    sends = []  # delivered after the lock is released
+    with state_lock(ctx):
+        st = S.load(ctx)
+        for finding in judge(ctx, st, pending, seen, listed=not args.pairs):
+            m = S.mission(st, finding["key"])
+            if finding["stalled"]:
+                finding = count_stall(m, finding)
+            elif finding["kind"] == "OK":
+                m.pop("stalls", None)
+            elif finding["kind"] == "CHECK":
+                wanted += finding["threads"]
+            emit(finding["kind"], finding["text"])
+            if finding["send"]:
+                sends.append(finding["send"])
+        S.save(ctx, st)
+    for who, thread, text in sends:
+        threads.deliver(ctx, who, thread, text)
+    if wanted:
+        emit("TODO", "look up each listed thread's status (t3_thread_list, or t3_thread_read), then: mm sync "
+                     + " ".join(f"{t}=<status>" for t in wanted))
+    watch.ensure(ctx)
+    return 0
+
+
+def cmd_done(ctx, args):
+    """A worker reported (it messaged the manager), or its thread stopped with an error. Apply its report; with
+    none, classify the stop from --error. Then one full tick (scrub, ingest, next dispatches)."""
+    ctx.require_manager("done")
+    pending = {k for k, _ in pending_reports(ctx)}
+    if args.key not in pending:
+        with state_lock(ctx):
+            st = S.load(ctx)
+            m = S.mission(st, args.key)
+            if m and m.get("status") == "running":
+                if not args.error:
+                    raise UsageError(f"{args.key} has no report: pass --error \"<why its thread stopped>\", or run "
+                                     "mm sync to see whether it stopped at all")
+                park_stopped(ctx, m, args.error, args.error)
+                S.save(ctx, st)
+            else:
+                emit("OK", f"{args.key}: nothing new ({m.get('status') if m else 'already archived'})")
+    from . import tick
+    args.no_dispatch = False
+    return tick.cmd_tick(ctx, args)
 
 
 # ---------- set / config ----------
 
 def _list(v):
     return [x.strip() for x in v.split(",") if x.strip()]
-
-
-def _model(v):
-    if v not in S.MODELS:
-        raise UsageError(f"model must be one of {sorted(S.MODELS)}")
-    return v
 
 
 def _status(v):
@@ -1257,9 +1193,9 @@ def _iso(v):
 
 
 SET_FIELDS = {"title": str, "goal": str, "summary": str, "branch": str, "base": lambda v: v or None,
-              "model": _model, "areas": _list, "blockedBy": _list, "links": _list,
+              "tier": str, "areas": _list, "blockedBy": _list, "links": _list,
               "status": _status, "resumeAt": _iso,
-              "frontend": S.parse_bool}  # true|false = override; auto = derive from areas (S.is_frontend)
+              "emulator": S.parse_bool}  # true|false = override; auto = derive from areas (S.needs_emulator)
 
 
 def cmd_set(ctx, args):
@@ -1275,6 +1211,8 @@ def cmd_set(ctx, args):
             if not sep or field not in SET_FIELDS:
                 raise UsageError(f"bad pair {pair!r}; fields: {', '.join(SET_FIELDS)}")
             m[field] = SET_FIELDS[field](value)
+            if field == "tier" and m[field] not in st["config"]["models"]["tiers"]:
+                raise UsageError(f"tier must be one of {', '.join(st['config']['models']['tiers'])}")
             changed.append(field)
         if m.get("status") == "abandoned":
             deps = S.dependents(st, args.key)
@@ -1340,7 +1278,7 @@ def cmd_move(ctx, args):
                 if src is not dest and src not in sources:
                     sources.append(src)
         if dest is None:
-            dest = new_lane(ctx, args.lane, [])
+            dest = new_lane(args.lane, [])
             st.setdefault("lanes", []).append(dest)
         q = dest["queue"]
         # Never ahead of the lane's in-flight mission.
@@ -1359,7 +1297,7 @@ def cmd_move(ctx, args):
         if errs:
             raise UsageError("move breaks blocker order (move them together, or --after): " + "; ".join(errs))
         if args.new:
-            ctx.act(f"create events/{args.lane}", ensure_dirs, ctx, [args.lane])
+            ctx.act("create .missions dirs", ensure_dirs, ctx)
         for src in sources:
             if not src.get("queue") and not src.get("current"):
                 closed += close_lane(ctx, st, src)
@@ -1375,17 +1313,13 @@ def _parse_value(raw):
         return raw
 
 
-def _lanes_ok(value):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
-
-
 def cmd_config(ctx, args):
+    """Change config.json: dotted.key=value pairs and/or --unset key. Refuses a result that does not validate."""
     ctx.require_manager("config")
     if not args.pairs and not args.unset:
         raise UsageError("give key=value pairs and/or --unset key")
     with state_lock(ctx):
-        st = S.load(ctx)
-        cfg = st.setdefault("config", {})
+        cfg = C.load(ctx)
         keys = []
         for pair in args.pairs:
             dotted, sep, raw = pair.partition("=")
@@ -1394,7 +1328,9 @@ def cmd_config(ctx, args):
             *parents, leaf = dotted.split(".")
             node = cfg
             for p in parents:
-                node = node.setdefault(p, {})
+                if node.get(p) is None:
+                    node[p] = {}
+                node = node[p]
                 if not isinstance(node, dict):
                     raise UsageError(f"{dotted}: {p} is not an object")
             value = _parse_value(raw)
@@ -1405,14 +1341,6 @@ def cmd_config(ctx, args):
                     value = raw
                 else:
                     raise UsageError(f"{dotted}: expected {type(old).__name__}, got {raw!r}")
-            if dotted == "delivery" and value not in ("pr", "push"):
-                raise UsageError("delivery must be pr | push")
-            if dotted == "workerModelDefault":
-                _model(value)
-            if dotted == "maxSessions" and not _lanes_ok(value):
-                raise UsageError("maxSessions must be a whole number >= 1 (use mm drain to stop dispatch)")
-            if dotted == "maxTests" and value is not None and not _lanes_ok(value):
-                raise UsageError("maxTests must be a whole number >= 1, or null for unlimited")
             node[leaf] = value
             keys.append(dotted)
         for dotted in args.unset or []:
@@ -1422,115 +1350,132 @@ def cmd_config(ctx, args):
                 node = node.get(p, {}) if isinstance(node, dict) else {}
             if isinstance(node, dict) and node.pop(leaf, None) is not None:
                 keys.append(f"-{dotted}")
-        S.save(ctx, st)
-        used = S.slots_used(st)
+        C.require_valid(cfg, ctx.repo)
+        ctx.act("save config.json", C.save, ctx, cfg)
     emit("OK", f"config: {', '.join(keys) or 'no change'}")
-    if "maxSessions" in keys and used > cfg["maxSessions"]:
-        emit("WARN", f"{used} lanes in flight > maxSessions={cfg['maxSessions']}; "
-                     "they finish, no new dispatch until under")
+    if "maxSessions" in keys and ctx.state_path.exists():
+        used = S.slots_used(S.load(ctx))
+        if used > cfg["maxSessions"]:
+            emit("WARN", f"{used} lanes in flight > maxSessions={cfg['maxSessions']}; "
+                         "they finish, no new dispatch until under")
     return 0
+
+
+def cmd_config_init(ctx, args):
+    ctx.require_manager("config-init")
+    if C.path(ctx).exists():
+        raise UsageError(".missions/config.json exists; edit it, or use mm config key=value")
+    ctx.missions.mkdir(parents=True, exist_ok=True)
+    add_exclude(ctx)
+    cfg = C.template()
+    cfg["worktreeRoot"] = fwd(C.home() / ctx.repo.name / "worktrees")
+    ctx.act("write config.json", C.save, ctx, cfg)
+    emit("OK", f"template written: {fwd(C.path(ctx))}")
+    emit("TODO", "fill it with the user (reference.md, Config), then mm config-check")
+    return 0
+
+
+def temp_folder_warnings(cfg, repo):
+    """Folders a temp cleaner may empty. Only a warning: a one-off test may use them on purpose."""
+    temp = Path(tempfile.gettempdir()).resolve()
+    asked = [("worktreeRoot", cfg.get("worktreeRoot")),
+             *[(f"testIsolation.env.{k}", v) for k, v in ((cfg.get("testIsolation") or {}).get("env") or {}).items()],
+             ("testIsolation.sweepDir", (cfg.get("testIsolation") or {}).get("sweepDir"))]
+    out = []
+    for name, value in asked:
+        if not isinstance(value, str) or not value:
+            continue
+        folder = Path(value)
+        folder = (folder if folder.is_absolute() else Path(repo) / folder)
+        try:
+            inside = temp in (folder.resolve(), *folder.resolve().parents)
+        except OSError:
+            continue
+        if inside:
+            out.append(f"{name} is inside the system temp folder ({temp}): a temp cleaner can empty it mid-run → "
+                       f"use a folder under {C.home().as_posix()}/{Path(repo).name}/")
+    return out
+
+
+def cmd_config_check(ctx, args):
+    cfg = C.load(ctx)
+    for warning in temp_folder_warnings(cfg, ctx.repo):
+        emit("WARN", warning)
+    errs = C.validate(cfg, ctx.repo)
+    if not errs:
+        emit("OK", "config.json valid")
+        return 0
+    emit("ERR", f"{len(errs)} problem(s) in config.json")
+    for e in errs:
+        sub(e)
+    return 1
 
 
 # ---------- migrate ----------
 
-_MOJIBAKE = re.compile("[ÃÂâð×][\u0080-ÿŒ-Ÿˆ-™]")
+TIER_BY_NAME = (("haiku", "small"), ("sonnet", "medium"), ("opus", "large"))
+CARRY = ("baseBranch", "delivery", "maxSessions", "maxTests", "worktreeRoot", "envFiles", "testCommand",
+         "analyzeCommand", "ignoreOverlap", "minFreeRamGb", "ramWaitMaxMin")
 
 
-def fix_mojibake(value):
-    """Undo UTF-8 text that was decoded as cp1252 (e.g. 'ðŸ¤– Claude:' → '🤖 Claude:')."""
-    if isinstance(value, dict):
-        return {k: fix_mojibake(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [fix_mojibake(v) for v in value]
-    if isinstance(value, str) and _MOJIBAKE.search(value):
-        try:
-            return value.encode("cp1252").decode("utf-8")
-        except (UnicodeEncodeError, UnicodeDecodeError):
-            return value
-    return value
+def tier_of(model):
+    return next((tier for name, tier in TIER_BY_NAME if name in str(model or "").lower()), "medium")
+
+
+def config_from_v2(old):
+    """New config.json from a v2 state's config block. Only carries what the run really set; anything the old
+    skill hardcoded stays at the template value for the user to fill."""
+    cfg = C.template()
+    cfg.update({k: old[k] for k in CARRY if old.get(k) is not None})
+    review = old.get("review") or {}
+    for k in ("maxRounds",):
+        if review.get(k) is not None:
+            cfg["review"][k] = review[k]
+    jira = old.get("jira") or {}
+    if jira.get("siteUrl") or jira.get("cloudId"):
+        cfg["jira"] = {"siteUrl": jira.get("siteUrl"), "jql": None,
+                       "label": jira.get("label"), "doneOnMerge": jira.get("doneOnMerge") or "worker",
+                       "statuses": jira.get("statuses") or {"start": None, "review": None, "done": None}}
+    return cfg
 
 
 def cmd_migrate(ctx, args):
+    """state.json v2 → v3: config moves to config.json, models become tiers, sessions become workers.
+    Refuses while missions are in flight: an old background session cannot be adopted as a t3code worker."""
     ctx.require_manager("migrate")
-    notes = []
     with state_lock(ctx):
         st = S.load(ctx, any_schema=True)
-        old_cfg = st.get("config", {})
-        ctx.act("create .missions dirs", ensure_dirs, ctx, [l.get("id") for l in st.get("lanes", [])])
-
-        n_arch = 0
-        legacy_merged = []
-        for f in sorted(ctx.missions.glob("archive-*.json")):
-            data = load_json(f)
-            legacy_merged += [m.get("id") for m in data.get("missions", []) if m.get("status") == "merged"]
-            S.archive(ctx, data.get("missions", []), data.get("lanes", []), date=f.stem[len("archive-"):])
-            ctx.act(f"delete {f.name} (merged into archived/)", f.unlink)
-            n_arch += 1
-        n_rep = ctx.act("move archive/ → archived/reports/", move_tree, ctx.p("archive"), ctx.p("archived", "reports")) or 0
-        for sub_dir, status in (("partial", "partial"), ("decisions", "needs_decision")):
-            d = ctx.p("reports", sub_dir)
-            if not d.is_dir():
-                continue
-            for f in sorted(d.glob("*.md")):
-                key, _, rest = f.stem.partition(".")
-                n = re.sub(r"\D", "", rest) or "1"
-                ctx.act(f"move reports/{sub_dir}/{f.name} → reports/ingested/", move, f,
-                        ctx.p("reports", "ingested", f"{key}.{n}.{status}.md"))
-                n_rep += 1
-            if not ctx.dry:
-                with contextlib.suppress(OSError):
-                    d.rmdir()
-
-        defaults = S.defaults()
-        cfg = fix_mojibake(S.deep_merge(defaults, old_cfg))
-        if cfg != S.deep_merge(defaults, old_cfg):
-            notes.append("fixed mojibake text in config")
-        st["config"] = cfg
-
-        done = list(st.get("doneKeys", []))
-        def add(k):
-            if k and k not in done:
-                done.append(k)
-        for m in st.get("missions", []):
-            if m.get("status") == "merged":
-                add(m["id"])
-        for k in legacy_merged:
-            add(k)
-        for ln in st.get("lanes", []):
-            for d in ln.get("missionsDone", []):
-                add(d.get("key") if isinstance(d, dict) else d)
-        archive_dir = ctx.p("archived")
-        for f in sorted(archive_dir.glob("archive-*.json")) if archive_dir.is_dir() else []:
-            for m in load_json(f).get("missions", []):
-                if m.get("status") == "merged":
-                    add(m.get("id"))
-        st["doneKeys"] = done
-
-        lane_ids = {l.get("id") for l in st.get("lanes", [])}
-        for ln in st.get("lanes", []):
-            ln.setdefault("hold", None)
-            ln.setdefault("missionsDone", [])
-            ln.setdefault("sessionsUsed", [])
-            ln.setdefault("session", dict(NO_SESSION))
-        orphans = {}
-        for m in st.get("missions", []):
-            if m.get("lane") and m["lane"] not in lane_ids:
-                orphans.setdefault(m["lane"], []).append(m["id"])
-            if m.get("status") not in S.STATUSES:
-                notes.append(f"{m['id']} has unknown status {m.get('status')!r}")
-        for lid, keys in orphans.items():
-            st.setdefault("lanes", []).append(new_lane(ctx, lid, keys))
-            if not ctx.dry:
-                ctx.p("events", lid, "done").mkdir(parents=True, exist_ok=True)
-            notes.append(f"recreated lane {lid} for {','.join(keys)}")
-        freed = refresh_blocked(st)
-        if freed:
-            notes.append(f"unblocked {','.join(freed)}")
         was = st.get("schemaVersion", 1)
-        st = {"schemaVersion": S.SCHEMA, **{k: v for k, v in st.items() if k != "schemaVersion"}}
-        S.save(ctx, st)
-    emit("OK", f"schema {was}→{S.SCHEMA}; {n_arch} archive files merged, {n_rep} reports moved, "
-               f"doneKeys={len(done)}")
-    for n in notes:
-        sub(n)
+        if was >= S.SCHEMA:
+            emit("OK", f"state.json already schema v{was}")
+            return 0
+        if was < 2:
+            raise UsageError("schema v1: run the previous skill version's mm migrate first")
+        busy = [m["id"] for m in st.get("missions", []) if m.get("status") in S.IN_FLIGHT]
+        if busy:
+            raise UsageError(f"missions in flight: {', '.join(busy)}. Drain them with the previous skill version first")
+        old = st.pop("config", {})
+        backup = ctx.p("archived", f"state-v{was}-{clock.stamp()}.json")
+        ctx.act(f"back up state.json → archived/{backup.name}", dump_json, backup, {**st, "config": old})
+        wrote_config = not C.path(ctx).exists()
+        if wrote_config:
+            ctx.act("write config.json from the old config", C.save, ctx, config_from_v2(old))
+        for m in st.get("missions", []):
+            m["tier"] = tier_of(m.pop("model", None))
+            if "frontend" in m:
+                m["emulator"] = m.pop("frontend")
+            m.pop("session", None)
+        for ln in st.get("lanes", []):
+            ln["workersUsed"] = ln.pop("sessionsUsed", [])
+            ln.pop("session", None)
+            ln.pop("eventsDir", None)
+            ln["worker"] = dict(NO_WORKER)
+        st["draining"] = bool(old.get("draining"))
+        st["schemaVersion"] = S.SCHEMA
+        ctx.act("create .missions dirs", ensure_dirs, ctx)
+        ctx.act("save state.json", dump_json, ctx.state_path, st)
+    emit("OK", f"schema {was}→{S.SCHEMA}; {len(st.get('missions', []))} missions, {len(st.get('lanes', []))} lanes")
+    if wrote_config:
+        emit("TODO", "complete .missions/config.json (models, review levels, jira, testIsolation, emulator, "
+                     "conflictResolver, workerNotes), then mm config-check")
     return 0

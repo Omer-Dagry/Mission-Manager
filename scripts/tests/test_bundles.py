@@ -1,10 +1,12 @@
-"""Bundled commands: tick, watch --tick, prune, intake, commit, pr, rebase, trigger --wait, batch reply, merge --report."""
+"""Bundled commands: tick, prune, intake, commit, pr, rebase, batch reply, merge --report."""
 import json
 import os
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from helpers import MERGED_REPORT, MMTest, lane, mission, state
-from mmlib import l10n, worker
+from helpers import MERGED_REPORT, MMTest, base_config, lane, mission, state
+from mmlib import l10n, manager, worker
 from mmlib.run import Result
 from test_dispatch import DispatchTest
 from test_worker import HEAD, WorkerTest, comment, thread
@@ -22,8 +24,8 @@ class Tick(DispatchTest):
     def setUp(self):
         super().setUp()
         wt = self.worktree("L1")
-        self.write_state(self.st([mission("A-1", "L1", "running", branch="feat/A-1"), mission("B-1", "L2")],
-                                 [lane("L1", ["A-1"], "A-1", wt, "s1"), lane("L2", ["B-1"])]))
+        self.setup_state(mission("A-1", "L1", "running", branch="feat/A-1"), mission("B-1", "L2"),
+                         lanes=[lane("L1", ["A-1"], "A-1", wt, "s1"), lane("L2", ["B-1"])])
         self.report("A-1", MERGED_REPORT.format(pr=14, key="A-1", areas="x"))
         self.fake.on(["git", "worktree", "add"], lambda a, c: (os.makedirs(a[4], exist_ok=True), Result(0))[1])
 
@@ -33,6 +35,7 @@ class Tick(DispatchTest):
         self.assertIn("A-1 merged", out)
         self.assertIn("SLOTS", out)
         self.assertIn("OK B-1 → L2", out)
+        self.assertIn("LAUNCH B-1 ", out)
         self.assertEqual(self.state()["missions"][0]["status"], "running")
         self.assertIn("A-1", self.state()["doneKeys"])
 
@@ -41,15 +44,6 @@ class Tick(DispatchTest):
         self.assertIn("A-1 merged", out)
         self.assertNotIn("OK B-1", out)
 
-    def test_watch_tick_runs_whole_wakeup_on_report(self):
-        code, out = self.mm("watch", "--tick", "--timeout", "0")
-        self.assertIn("REPORT A-1", out)
-        self.assertIn("OK B-1 → L2", out)
-
-    def test_watch_ingest_only_applies_reports(self):
-        code, out = self.mm("watch", "--ingest", "--timeout", "0")
-        self.assertIn("A-1 merged", out)
-        self.assertNotIn("OK B-1", out)
 
 
 class Prune(MMTest):
@@ -101,6 +95,7 @@ def blocked_by(key, cat="new"):
 class Intake(MMTest):
     def setUp(self):
         super().setUp()
+        self.write_config(base_config())
         (self.repo / ".git" / "info").mkdir(parents=True)
         (self.repo / "backend" / "Logic").mkdir(parents=True)
         self.issues = {
@@ -113,12 +108,11 @@ class Intake(MMTest):
         }
         self.fake.on(["acli", "jira", "workitem", "search"], Result(0, json.dumps([{"key": k} for k in self.issues])))
         self.fake.on(["acli", "jira", "workitem", "view"], lambda a, c: Result(0, json.dumps(self.issues[a[4]])))
-        self.fake.on(["acli", "jira", "auth", "status"], Result(0, "✓ Authenticated\n  Site: x.atlassian.net\n"))
         self.fake.on(["git", "branch", "--show-current"], Result(0, "staging\n"))
         self.out = self.tmp / "plan.json"
 
-    def test_plan_lanes_blockers_models_and_skips(self):
-        code, out = self.mm("intake", "--project", "A", "--test-command", "make test", "--out", str(self.out))
+    def test_plan_lanes_blockers_tiers_and_skips(self):
+        code, out = self.mm("intake", "--providers", "prov", "--project", "A", "--test-command", "make test", "--out", str(self.out))
         self.assertEqual(code, 0, out)
         self.assertIn("SKIP A-4: blocked by Z-9", out)
         plan = json.loads(self.out.read_text(encoding="utf-8"))
@@ -128,35 +122,32 @@ class Intake(MMTest):
         by = {m["id"]: m for m in plan["missions"]}
         self.assertEqual(by["A-2"]["blockedBy"], ["A-1"])
         self.assertEqual(by["A-1"]["areas"], ["backend/Logic"])
-        self.assertEqual(by["A-3"]["model"], "claude-haiku-5-5")
-        self.assertEqual(by["A-6"]["model"], "claude-opus-5-5")
-        self.assertEqual(by["A-1"]["model"], "claude-sonnet-5-5")
+        self.assertEqual((by["A-3"]["tier"], by["A-6"]["tier"], by["A-1"]["tier"]), ("small", "large", "medium"))
         self.assertEqual(by["A-1"]["goal"], "Change backend/Logic and more.")
         self.assertEqual(plan["doneKeys"], ["Z-1"])
-        self.assertEqual(plan["config"], {"baseBranch": "staging", "delivery": "pr", "testCommand": "make test",
-                                          "jira": {"siteUrl": "https://x.atlassian.net"}})
+        self.assertEqual(plan["config"], {"testCommand": "make test", "providers": ["prov"]})  # only per-run choices
 
     def test_plan_is_accepted_by_init(self):
-        self.mm("intake", "--project", "A", "--test-command", "make test", "--out", str(self.out))
+        self.mm("intake", "--providers", "prov", "--project", "A", "--test-command", "make test", "--out", str(self.out))
         self.fake.on(["git", "ls-remote", "--heads", "origin", "staging"], Result(0, "abc\trefs/heads/staging\n"))
         code, out = self.mm("init", "--plan", str(self.out))
         self.assertEqual(code, 0, out)
         self.assertIn("5 missions", out)
 
-    def test_plan_sets_frontend_from_areas_and_init_keeps_it(self):
+    def test_plan_sets_emulator_from_areas_and_init_keeps_it(self):
         (self.repo / "src" / "frontend" / "lib").mkdir(parents=True)
         self.issues = {"A-1": issue("A-1", "Add endpoint", "Change backend/Logic and more."),
                        "A-7": issue("A-7", "Widget spacing", "Change src/frontend/lib only.")}
         self.fake.on(["acli", "jira", "workitem", "search"], Result(0, json.dumps([{"key": k} for k in self.issues])))
-        code, out = self.mm("intake", "--project", "A", "--test-command", "make test", "--out", str(self.out))
+        code, out = self.mm("intake", "--providers", "prov", "--project", "A", "--test-command", "make test", "--out", str(self.out))
         self.assertEqual(code, 0, out)
         by = {m["id"]: m for m in json.loads(self.out.read_text(encoding="utf-8"))["missions"]}
-        self.assertEqual((by["A-1"]["frontend"], by["A-7"]["frontend"]), (False, True))
-        self.assertRegex(out, r"A-7\[\w+,fe\]")
+        self.assertEqual((by["A-1"]["emulator"], by["A-7"]["emulator"]), (False, True))
+        self.assertRegex(out, r"A-7\[\w+,emu\]")
         self.fake.on(["git", "ls-remote", "--heads", "origin", "staging"], Result(0, "abc\trefs/heads/staging\n"))
         self.assertEqual(self.mm("init", "--plan", str(self.out))[0], 0)
         st = {m["id"]: m for m in self.state()["missions"]}
-        self.assertEqual((st["A-1"]["frontend"], st["A-7"]["frontend"]), (False, True))
+        self.assertEqual((st["A-1"]["emulator"], st["A-7"]["emulator"]), (False, True))
 
     def test_subtask_joins_parent_lane_and_state_dedupes(self):
         self.issues = {"A-1": issue("A-1", "Parent"), "A-2": issue("A-2", "Child", sub=True, parent="A-1"),
@@ -166,54 +157,81 @@ class Intake(MMTest):
         code, out = self.mm("intake", "--project", "A", "--out", str(self.out))
         plan = json.loads(self.out.read_text(encoding="utf-8"))
         self.assertEqual([l["queue"] for l in plan["lanes"]], [["A-1", "A-2"]])  # A-3 already live
-        self.assertIn("TODO plan config missing: testCommand", out)
 
 
 class IntakeReview(Intake):
-    def envelope(self, out):
-        return Result(0, json.dumps({"is_error": False, "structured_output": out, "total_cost_usd": 0.5}))
+    def intake(self, *extra):
+        return self.mm("intake", "--providers", "prov", "--project", "A", "--out", str(self.out), *extra)
 
-    def test_reviewer_overrides_models_areas_and_merges_lanes(self):
-        (self.repo / "backend" / "Api").mkdir()
-        self.fake.on(["claude", "-p"], self.envelope({"missions": [
-            {"id": "A-3", "model": "sonnet", "areas": ["backend/Api", "nope/missing"], "why": "touches api"},
-            {"id": "A-6", "model": "sonnet", "areas": []}], "sameLane": [["A-3", "A-5"]]}))
-        code, out = self.mm("intake", "--project", "A", "--test-command", "make test", "--out", str(self.out))
+    def test_prints_reviewer_thread_request_with_configured_model(self):
+        code, out = self.intake()
         self.assertEqual(code, 0, out)
-        call = self.fake.called("claude", "-p")[0]
-        self.assertEqual(call[call.index("--model") + 1], "claude-sonnet-5-5")
-        self.assertEqual(call[call.index("--effort") + 1], "high")
-        self.assertEqual(call[call.index("--tools") + 1], "Read,Grep,Glob")
-        self.assertIn("REVIEW 2 changed, 1 same-lane links, cost $0.50", out)
+        line = next(l for l in out.splitlines() if l.startswith("LAUNCH INTAKE "))
+        req = json.loads(line[len("LAUNCH INTAKE "):])
+        self.assertEqual((req["modelSelection"]["model"], req["workspaceStrategy"]), ("model-intake", {"type": "root"}))
+        prompt = self.p("prompts", "intake-review.txt").read_text(encoding="utf-8")
+        self.assertIn("intake-review.json", prompt)
+        self.assertIn('{"threadId": "mgr-1", "message": "Intake reviewer finished. Run: mm intake-apply"', prompt)
+        self.assertIn('"draftTier": "large"', prompt)
+
+    def test_apply_overrides_tiers_areas_and_merges_lanes(self):
+        (self.repo / "backend" / "Api").mkdir()
+        self.intake()
+        self.p("intake-review.json").write_text(json.dumps({"missions": [
+            {"id": "A-3", "tier": "medium", "areas": ["backend/Api", "nope/missing"], "why": "touches api"},
+            {"id": "A-6", "tier": "medium", "areas": []}, {"id": "A-1", "tier": "gigantic", "areas": []}],
+            "sameLane": [["A-3", "A-5"]]}), encoding="utf-8")
+        code, out = self.mm("intake-apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("REVIEW 2 changed, 1 same-lane links", out)
         plan = json.loads(self.out.read_text(encoding="utf-8"))
         by = {m["id"]: m for m in plan["missions"]}
-        self.assertEqual((by["A-3"]["model"], by["A-3"]["areas"]), ("claude-sonnet-5-5", ["backend/Api"]))  # missing dir dropped
-        self.assertEqual(by["A-6"]["model"], "claude-sonnet-5-5")
+        self.assertEqual((by["A-3"]["tier"], by["A-3"]["areas"]), ("medium", ["backend/Api"]))  # missing dir dropped
+        self.assertEqual((by["A-6"]["tier"], by["A-1"]["areas"]), ("medium", ["backend/Logic"]))  # unknown tier ignored
         lane_of = {m["id"]: m["lane"] for m in plan["missions"]}
         self.assertEqual(lane_of["A-3"], lane_of["A-5"])
 
-    def test_reviewer_failure_keeps_guesses(self):
-        self.fake.on(["claude", "-p"], Result(1, "", "boom"))
-        code, out = self.mm("intake", "--project", "A", "--test-command", "make test", "--out", str(self.out))
-        self.assertEqual(code, 0, out)
-        self.assertIn("WARN reviewer session failed", out)
-        by = {m["id"]: m for m in json.loads(self.out.read_text(encoding="utf-8"))["missions"]}
-        self.assertEqual(by["A-6"]["model"], "claude-opus-5-5")
+    def test_apply_without_result_keeps_the_draft(self):
+        self.intake()
+        before = self.out.read_text(encoding="utf-8")
+        code, out = self.mm("intake-apply")
+        self.assertEqual(code, 1)
+        self.assertIn("reviewer wrote nothing", out)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), before)
 
-    def test_no_review_skips_session(self):
-        code, out = self.mm("intake", "--project", "A", "--test-command", "make test", "--no-review", "--out", str(self.out))
+    def test_no_review_prints_no_request(self):
+        code, out = self.intake("--no-review")
         self.assertEqual(code, 0, out)
-        self.assertFalse(self.fake.called("claude"))
+        self.assertNotIn("LAUNCH", out)
+
+    def test_new_run_needs_the_providers_answer_before_any_agent(self):
+        code, out = self.mm("intake", "--project", "A", "--out", str(self.out))
+        self.assertEqual(code, 2)
+        self.assertIn("first ask the user which of t3code's available providers", out)
+        self.assertNotIn("LAUNCH", out)
+        self.assertFalse(self.fake.called("acli"))
+
+    def test_intake_refuses_a_reviewer_on_an_unchosen_provider(self):
+        code, out = self.mm("intake", "--providers", "other", "--project", "A", "--out", str(self.out))
+        self.assertEqual(code, 2)
+        self.assertIn("models.intake: provider prov is not in providers (other)", out)
+        self.assertNotIn("LAUNCH", out)
+
+    def test_needs_jira_config(self):
+        self.write_config(base_config(jira=None))
+        code, out = self.intake()
+        self.assertEqual(code, 2)
+        self.assertIn("config.jira is null", out)
 
 
 class WorktreeRelease(MMTest):
     def lane_state(self, wt, **kw):
-        self.write_state(state([mission("A-1", "L1", "running")], [lane("L1", ["A-1"], "A-1", wt, "s1")]))
+        self.write_state(state([mission("A-1", "L1", "running")], [lane("L1", ["A-1"], "A-1", wt, "s1")], **kw))
         self.report("A-1", MERGED_REPORT.format(pr=3, key="A-1", areas="x"))
 
     def test_containers_mounting_the_worktree_are_removed_first(self):
         wt = self.worktree("L1")
-        self.lane_state(wt)
+        self.lane_state(wt, removeBindMountContainers=True)
         self.fake.on(["docker", "ps", "-a", "-q"], Result(0, "c1\nc2\n"))
         host = "/run/desktop/mnt/host/" + wt[0].lower() + wt[2:]
         self.fake.on(["docker", "inspect"], Result(0, f"/app-api-1|{wt.replace('/', chr(92))}/backend/db;\n"
@@ -227,6 +245,13 @@ class WorktreeRelease(MMTest):
         self.assertLess(calls.index(["docker", "rm", "-f", "pg"]), calls.index(["git", "worktree", "remove", wt]))
         self.assertIn("WARN L1: removed container app-api-1", out)
 
+
+    def test_containers_untouched_unless_configured(self):
+        wt = self.worktree("L1")
+        self.lane_state(wt)
+        self.mm("ingest")
+        self.assertFalse(self.fake.called("docker"))
+
     def test_retries_then_succeeds(self):
         wt = self.worktree("L1")
         self.lane_state(wt)
@@ -235,7 +260,6 @@ class WorktreeRelease(MMTest):
         code, out = self.mm("ingest")
         self.assertIn("L1 done → worktree removed", out)
         self.assertEqual(len(self.fake.called("git", "worktree", "remove")), 3)
-
     def test_leftover_empty_dirs_are_swept_when_git_dropped_the_worktree(self):
         wt = self.worktree("L1")
         (self.tmp / "wt" / "L1" / "backend" / "db").mkdir(parents=True)
@@ -245,6 +269,16 @@ class WorktreeRelease(MMTest):
         self.assertIn("L1 done → worktree removed", out)
         self.assertFalse((self.tmp / "wt" / "L1").exists())
         self.assertTrue(self.fake.called("git", "worktree", "prune"))
+
+    def test_empty_folder_held_open_does_not_keep_the_lane(self):
+        wt = self.worktree("L1")
+        self.lane_state(wt)
+        self.fake.on(["git", "worktree", "remove"], Result(1, "", "is not a working tree"))
+        with mock.patch.object(manager.shutil, "rmtree", lambda *a, **k: None):  # the OS refuses: handle open
+            code, out = self.mm("ingest")
+        self.assertIn("L1 done → worktree removed", out)
+        self.assertIn("still held open", out)
+        self.assertEqual(self.state()["lanes"], [])
 
     def test_leftover_with_files_is_kept_and_flagged_then_retried_by_scrub(self):
         wt = self.worktree("L1")
@@ -290,7 +324,7 @@ class Pr(WorkerTest):
         super().setUp()
         st = self.state()
         st["config"]["delivery"] = "pr"
-        st["config"]["jira"] = {"siteUrl": "https://x.atlassian.net", "doneOnMerge": "worker"}
+        st["config"]["jira"].update(siteUrl="https://x.atlassian.net", doneOnMerge="worker")
         st["source"] = {"type": "jira"}
         self.write_state(st)
         self.fake.on(["git", "branch", "--show-current"], Result(0, "feat/A-1\n"))
@@ -301,9 +335,8 @@ class Pr(WorkerTest):
             "status": {"name": "In Progress"}, "assignee": {"x": 1}, "labels": ["mission-manager"]}})))
         for verb in ("transition", "comment"):
             self.fake.on(["acli", "jira", "workitem", verb], OK_JSON)
-        worker._post = lambda url, payload, timeout=30: (self.posts.append(payload), (200, "ok"))[1]
 
-    def test_push_create_trigger_jira(self):
+    def test_push_create_review_request_jira(self):
         code, out = self.mm("pr", "A-1", "--title", "Add retry", "--body", "Also touches A-2.", "--tests", "backend PASS 12; frontend PASS 30")
         self.assertEqual(code, 0, out)
         self.assertTrue(self.fake.called("git", "push", "-u", "origin", "feat/A-1"))
@@ -313,7 +346,7 @@ class Pr(WorkerTest):
             body = f.read()
         self.assertTrue(body.startswith("Jira: [A-1](https://x.atlassian.net/browse/A-1)"))
         self.assertIn("[A-2](https://x.atlassian.net/browse/A-2)", body)
-        self.assertEqual(self.posts[0]["pr"], 14)
+        self.assertIn('LAUNCH REVIEW {"title": "mm review #14 A-1"', out)
         comment = self.fake.called("gh", "pr", "comment")[0]
         self.assertEqual(comment[3], "14")
         self.assertIn("backend PASS 12; frontend PASS 30", comment[-1])
@@ -346,13 +379,15 @@ class Pr(WorkerTest):
         code, out = self.mm("pr", "A-1", "--title", "A-1 x", "--body", "x", "--tests", "backend PASS 12; frontend PASS 30")
         self.assertEqual(code, 0, out)
         self.assertIn("WARN", out)
-        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(out.count("LAUNCH REVIEW "), 1)
 
-    def test_hook_failure_is_err(self):
-        worker._post = lambda *a, **k: (0, "refused")
-        code, out = self.mm("pr", "A-1", "--title", "A-1 x", "--body", "x", "--tests", "backend PASS 12; frontend PASS 30")
+
+    def test_paused_reviews_open_the_pr_but_request_nothing(self):
+        self.p("reviews-paused").write_text("", encoding="utf-8")
+        code, out = self.mm("pr", "A-1", "--title", "A-1 x", "--body", "x", "--tests", "t")
         self.assertEqual(code, 1)
-
+        self.assertTrue(self.fake.called("gh", "pr", "create"))
+        self.assertNotIn("LAUNCH", out)
     def test_push_delivery_refused(self):
         st = self.state()
         st["config"]["delivery"] = "push"
@@ -366,7 +401,6 @@ class Rebase(WorkerTest):
         self.fake.on(["git", "branch", "--show-current"], Result(0, "feat/A-1\n"))
         self.fake.on(["git", "rev-parse", "HEAD"], Result(0, "aaaaaaa\n"), Result(0, "bbbbbbb\n"))
         passing_tests(self.fake)
-        worker._post = lambda url, payload, timeout=30: (self.posts.append(payload), (200, "ok"))[1]
 
     def test_no_pr_stops_with_next(self):
         code, out = self.mm("rebase", "A-1")
@@ -383,7 +417,7 @@ class Rebase(WorkerTest):
         self.assertEqual(push[:3], ["git", "push", "--force-with-lease"])
         self.assertEqual(push[-1], "HEAD:refs/heads/feat/A-1")
         self.assertIn("A-0 merged", self.fake.called("gh", "pr", "comment")[0][-1])
-        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(out.count("LAUNCH REVIEW "), 1)
 
     def test_head_unchanged_skips_push(self):
         self.fake.on(["git", "rev-parse", "HEAD"], Result(0, "aaaaaaa\n"))
@@ -392,19 +426,31 @@ class Rebase(WorkerTest):
         self.assertEqual(code, 0, out)
         self.assertFalse(self.fake.called("git", "push"))
 
-    def test_non_mechanical_conflict_aborts_and_escalates(self):
+
+    def conflict(self, resolver):
+        st = self.state()
+        st["config"]["conflictResolver"] = resolver
+        self.write_state(st)
         self.fake.on(["git", "rebase", "origin/staging"], Result(1, "", "CONFLICT"))
         old = (l10n.rebase_in_progress, l10n.cmd_l10n_resolve)
         self.addCleanup(lambda: (setattr(l10n, "rebase_in_progress", old[0]), setattr(l10n, "cmd_l10n_resolve", old[1])))
+        calls = []
         l10n.rebase_in_progress = lambda: True
-        l10n.cmd_l10n_resolve = lambda ctx, args: 1
+        l10n.cmd_l10n_resolve = lambda ctx, args: (calls.append(1), 1)[1]
         code, out = self.mm("rebase", "A-1")
         self.assertEqual(code, 1)
         self.assertIn("ESCALATE", out)
         self.assertTrue(self.fake.called("git", "rebase", "--abort"))
+        return calls
 
+    def test_conflict_without_resolver_escalates(self):
+        self.assertEqual(self.conflict(None), [])
+
+    def test_configured_resolver_runs_and_non_mechanical_escalates(self):
+        self.assertEqual(self.conflict("flutter-l10n"), [1])
     def test_same_failures_as_baseline_is_ok_new_failures_stop(self):
-        self.p("status", "A-1.baseline.json").write_text(json.dumps({"failing": ["t1"], "code": 1}), encoding="utf-8")
+        self.p("status", "A-1.baseline.json").write_text(
+            json.dumps({"failing": ["t1"], "code": 1, "sha": "ba5e000", "clean": True}), encoding="utf-8")
         for shell in ("bash", "cmd"):
             self.fake.on([shell], Result(1, "Failed t1\n"))
         code, out = self.mm("rebase", "A-1")
@@ -416,13 +462,66 @@ class Rebase(WorkerTest):
         self.assertIn("NEW failures: t2", out)
 
 
-class TriggerWait(WorkerTest):
-    def test_trigger_then_wait_rearms(self):
-        worker._post = lambda url, payload, timeout=30: (self.posts.append(payload), (200, "ok"))[1]
-        code, out = self.mm("review", "trigger", "A-1", "14", "--wait", "--timeout", "0")
+class ReviewerCleanup(MMTest):
+    """A reviewer's own worktree and branch are removed once its mission merged, unless something in it would be lost."""
+
+    BRANCH = "mm/review-a-1-1-20261201t175938z"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.tmp / "t3-trees" / "review"
+        self.folder.mkdir(parents=True)
+        self.write_state(state([mission("A-1", "L1", "running"), mission("A-10", "L2", "running")],
+                               [lane("L1", ["A-1"], "A-1"), lane("L2", ["A-10"], "A-10")]))
+        self.report("A-1", MERGED_REPORT.format(pr=3, key="A-1", areas="x"))
+        self.trees((self.folder, self.BRANCH))
+
+    def trees(self, *rows):
+        text = f"worktree {self.repo}\nHEAD 1\nbranch refs/heads/main\n\n" + "".join(
+            f"worktree {path}\nHEAD 2\nbranch refs/heads/{branch}\n\n" for path, branch in rows)
+        self.fake.on(["git", "worktree", "list"], Result(0, text))
+
+    def removed(self):
+        return [c[-1] for c in self.fake.called("git", "worktree", "remove")]
+
+    def deleted(self):
+        return [c[-1] for c in self.fake.called("git", "branch", "-D")]
+
+    def test_clean_reviewer_worktree_and_branch_are_removed(self):
+        code, out = self.mm("ingest")
         self.assertEqual(code, 0, out)
-        self.assertIn("OK triggered pr=14", out)
-        self.assertIn("REARM", out)
+        self.assertEqual([Path(p) for p in self.removed()], [self.folder])
+        self.assertIn(self.BRANCH, self.deleted())
+        self.assertIn("reviewer worktree removed", out)
+        self.assertNotIn("--force", sum(self.fake.calls, []))
+
+    def test_dirty_reviewer_worktree_is_kept(self):
+        self.fake.on(["git", "-C", str(self.folder).replace("\\", "/"), "status"], Result(0, "?? notes.md\n"))
+        out = self.mm("ingest")[1]
+        self.assertEqual(self.removed(), [])
+        self.assertNotIn(self.BRANCH, self.deleted())
+        self.assertIn("notes.md", out)
+
+    def test_branch_with_commits_found_nowhere_else_is_kept(self):
+        self.fake.on(["git", "log", "--oneline", self.BRANCH], Result(0, "abc1 local work\n"))
+        out = self.mm("ingest")[1]
+        self.assertEqual(self.removed(), [])
+        self.assertNotIn(self.BRANCH, self.deleted())
+        self.assertIn("commits on no remote", out)
+
+    def test_other_missions_and_other_branches_are_left_alone(self):
+        self.trees((self.folder, "mm/review-a-10-1-20261201t175938z"), (self.tmp / "mine", "mm/review-a-1-notes"))
+        (self.tmp / "mine").mkdir()
+        self.mm("ingest")
+        self.assertEqual(self.removed(), [])
+
+    def test_scrub_retries_for_merged_missions(self):
+        self.trees()
+        self.mm("ingest")
+        self.trees((self.folder, self.BRANCH))
+        code, out = self.mm("scrub")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([Path(p) for p in self.removed()], [self.folder])
 
 
 class ReplyBatchAndMerge(WorkerTest):
@@ -454,6 +553,7 @@ class ReplyBatchAndMerge(WorkerTest):
         self.assertEqual(self.mm("review", "reply", "A-1", "T1", "--fixed", "a", "--declined", "b")[0], 2)
 
     def test_merge_with_summary_writes_report(self):
+        self.proven_head(HEAD)
         self.pr(comments=[comment("Approved 3fa9c21")])
         self.fake.on(["git", "log"], Result(0, "abc1 feat: x\n"))
         code, out = self.mm("review", "merge", "A-1", "--summary", "did it", "--areas", "backend/x", "--tests", "green")

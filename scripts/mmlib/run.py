@@ -1,12 +1,11 @@
-"""Single subprocess gateway (git, gh, claude). Tests swap it with set_runner()."""
+"""Single subprocess gateway (git, gh, acli, ...). Tests swap it with set_runner()."""
 import os
 import shutil
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-
-GH_FALLBACK = "gh"
+from pathlib import Path
 
 
 @dataclass
@@ -22,27 +21,55 @@ class Result:
 
 
 _runner = None
+_tools = {}
+
+
+def set_tools(tools):
+    """config.tools: {"gh": path, ...}; null entries = look on PATH."""
+    _tools.clear()
+    _tools.update({k: v for k, v in (tools or {}).items() if v})
 
 
 def set_runner(fn):
-    """fn(args: list[str], cwd) -> Result. None restores real subprocess calls."""
+    """fn(args: list[str], cwd[, input]) -> Result. None restores real subprocess calls."""
     global _runner
     _runner = fn
 
 
-def tool(name):
-    found = shutil.which(name)
-    if found:
+def _is_wsl_launcher(path):
+    low = str(path).replace("/", "\\").lower()
+    return "\\system32\\" in low or "\\windowsapps\\" in low
+
+
+def find_bash(windows=None):
+    """The shell for configured test commands: tools.bash, else on Windows the bash that ships with git, else the
+    one on PATH. Windows' own bash.exe starts WSL, which cannot run Windows paths, and which of the two comes first
+    on PATH differs between agent environments. None = no usable bash."""
+    if _tools.get("bash"):
+        return _tools["bash"]
+    windows = os.name == "nt" if windows is None else windows
+    found = shutil.which("bash")
+    if not windows:
         return found
-    if name == "gh" and os.path.exists(GH_FALLBACK):
-        return GH_FALLBACK
-    return name
+    git = shutil.which("git")
+    for folder in list(Path(git).parents)[:3] if git else []:
+        for candidate in (folder / "bin" / "bash.exe", folder / "usr" / "bin" / "bash.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    return None if not found or _is_wsl_launcher(found) else found
+
+
+def tool(name):
+    if name == "bash":
+        return find_bash() or name
+    return _tools.get(name) or shutil.which(name) or name
 
 
 def run(args, cwd=None, timeout=120, input=None):
     args = [str(a) for a in args]
     if _runner is not None:
-        return _runner(args, str(cwd) if cwd else None)
+        where = str(cwd) if cwd else None
+        return _runner(args, where) if input is None else _runner(args, where, input)
     try:
         proc = subprocess.run(
             [tool(args[0]), *args[1:]], cwd=cwd, input=input, timeout=timeout,

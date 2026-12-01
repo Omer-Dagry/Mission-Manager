@@ -15,10 +15,54 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mm  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from mmlib import clock, emulator, run  # noqa: E402
+from mmlib import clock, config as C, emulator, run, t3  # noqa: E402
 from mmlib.run import Result  # noqa: E402
 
 NOW = datetime(2026, 10, 19, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def target(model):
+    return {"provider": "prov", "model": model, "options": {}}
+
+
+def isolation(**over):
+    out = {"match": "run_all_tests", "args": [{"flag": "-PortOffset", "value": "{portOffset}"},
+                                                  {"flag": "-ProjectName", "value": "{project}"}],
+           "project": "app-test-{lane}", "ports": [3000, 5432, 8080], "portStep": 100,
+           "env": {"APP_CI_ROOT": "X:\\app-ci"}, "sweepDir": "X:\\app-ci\\{project}"}
+    out.update(over)
+    return out
+
+
+def emulator_cfg(**over):
+    out = {"avd": "Test_Phone", "serial": "emulator-5554", "androidSdk": "X:\\sdk", "headless": False,
+           "memoryMb": None, "noSnapshot": False, "gpu": None, "logOutput": True,
+           "bootMaxMin": 4, "idleCloseMin": 5, "timeoutMin": 40, "match": "run_all_tests",
+           "unlessArgs": ["-SkipUiTests", "-ServicesOnly"], "skipArg": "-SkipUiTests",
+           "waiver": "Emulator stage skipped with the owner's permission",
+           "areaRegex": r"(?:^|/)(?:frontend|flutter)(?:/|$)|^lib(?:/|$)|\.dart$",
+           "textRegex": r"\b(?:flutter|frontend|dart)\b"}
+    out.update(over)
+    return out
+
+
+def base_config(**over):
+    """A complete, valid config.json. Keyword args replace top-level keys; `review` is merged."""
+    cfg = C.template()
+    cfg.update(baseBranch="staging", worktreeRoot="../repo-worktrees", testCommand="make test", providers=["prov"])
+    cfg["models"].update(tiers={t: target(f"model-{t}") for t in ("small", "medium", "large")},
+                         intake=target("model-intake"))
+    cfg["review"].update(levels={n: target(f"review-{n}") for n in ("light", "standard", "deep")},
+                         selfTag="🤖 Claude:")
+    cfg["jira"] = {"siteUrl": "https://x.atlassian.net", "jql": "project = {project}", "label": "mission-manager",
+                   "doneOnMerge": "automation", "statuses": {"start": "In Progress", "review": "In Review", "done": "Done"}}
+    cfg["testIsolation"] = isolation()
+    cfg["emulator"] = emulator_cfg()
+    for section in ("review", "jira"):  # partial overrides merge into the section
+        if isinstance(over.get(section), dict):
+            cfg[section].update(over.pop(section))
+    cfg.update(over)
+    return cfg
 
 
 class FakeRunner:
@@ -26,6 +70,7 @@ class FakeRunner:
 
     def __init__(self):
         self.calls = []
+        self.inputs = []  # (argv, stdin) per call, same order as calls
         self.rules = []
 
     def on(self, prefix, *responses):
@@ -33,8 +78,9 @@ class FakeRunner:
         self.rules.insert(0, (tuple(prefix), list(responses)))  # newest wins among equal prefixes
         self.rules.sort(key=lambda r: -len(r[0]))
 
-    def __call__(self, args, cwd):
+    def __call__(self, args, cwd, input=None):
         self.calls.append(args)
+        self.inputs.append((args, input))
         for prefix, responses in self.rules:
             if tuple(args[: len(prefix)]) == prefix:
                 resp = responses.pop(0) if len(responses) > 1 else responses[0]
@@ -45,8 +91,8 @@ class FakeRunner:
         return [c for c in self.calls if tuple(c[: len(prefix)]) == prefix]
 
 
-def agents_json(*entries):
-    return Result(0, json.dumps(list(entries)))
+def json_result(value):
+    return Result(0, json.dumps(value))
 
 
 class MMTest(unittest.TestCase):
@@ -55,19 +101,21 @@ class MMTest(unittest.TestCase):
         self.repo = self.tmp / "repo"
         (self.repo / ".missions").mkdir(parents=True)
         self.fake = FakeRunner()
-        self.fake.on(["claude", "agents"], agents_json())
         self.fake.on(["git", "worktree", "list"], Result(0, f"worktree {self.repo}\n"))
         # Emulator: never touch the real one. Default = emulator-5554 online + booted, no emulator processes.
-        adb = emulator.adb_exe({})
+        adb = emulator.adb_exe(base_config())
         self.fake.on([adb, "devices"], Result(0, "List of devices attached\nemulator-5554\tdevice\n\n"))
         self.fake.on([adb, "-s"], Result(0, "1\n"))
         self._emu_patches = [mock.patch.object(emulator, "emulator_processes", return_value=[]),
                              mock.patch.object(emulator, "spawn_detached", side_effect=AssertionError("real boot"))]
+        # t3code: never the real CLI. Default = none, so mm prints the tool call (test_t3 turns it on).
+        self._emu_patches.append(mock.patch.object(t3, "find", return_value=None))
         for p in self._emu_patches:
             p.start()
         run.set_runner(self.fake)
         clock.set_now(NOW)
         clock.set_sleep(lambda s: None)
+        (self.repo / ".missions" / "manager-thread").write_text("mgr-1\n", encoding="utf-8")
         self._env = os.environ.get("MM_REPO")
         os.environ["MM_REPO"] = str(self.repo)
 
@@ -94,14 +142,31 @@ class MMTest(unittest.TestCase):
         return code, buf.getvalue()
 
     def write_state(self, st):
+        st = dict(st)
+        cfg = dict(st.pop("config"))
+        st["draining"] = cfg.pop("draining", False)
+        self.write_config(cfg)
         self.p("state.json").write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
         for d in ("reports/ingested", "status", "locks", "archived", "logs", "prompts"):
             self.p(*d.split("/")).mkdir(parents=True, exist_ok=True)
-        for ln in st.get("lanes", []):
-            self.p("events", ln["id"], "done").mkdir(parents=True, exist_ok=True)
+
+    def write_config(self, cfg):
+        self.p("config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def config(self):
+        return json.loads(self.p("config.json").read_text(encoding="utf-8"))
 
     def state(self):
-        return json.loads(self.p("state.json").read_text(encoding="utf-8"))
+        """state.json with config.json attached (as mmlib.state.load sees it)."""
+        st = json.loads(self.p("state.json").read_text(encoding="utf-8"))
+        st["config"] = {**self.config(), "draining": st.get("draining", False)}
+        return st
+
+    def proven_head(self, sha):
+        """HEAD is `sha` and the full test command already passed on it (what the delivery gate requires)."""
+        self.fake.on(["git", "rev-parse", "HEAD"], Result(0, sha + "\n"))
+        self.p("tested").mkdir(parents=True, exist_ok=True)
+        self.p("tested", sha).write_text("{}", encoding="utf-8")
 
     def report(self, key, text):
         path = self.p("reports", f"{key}.md")
@@ -122,27 +187,25 @@ class MMTest(unittest.TestCase):
 
 def mission(key, lane, status="pending", **kw):
     m = {"id": key, "jira": key, "title": f"title {key}", "goal": "goal", "areas": [], "blockedBy": [],
-         "links": [], "base": None, "model": "claude-sonnet-5-5", "lane": lane, "status": status,
+         "links": [], "base": None, "tier": "medium", "lane": lane, "status": status,
          "branch": None, "attempts": 0, "summary": None, "pr": None}
     m.update(kw)
     return m
 
 
-def lane(lid, queue, current=None, worktree=None, short=None, **kw):
-    ln = {"id": lid, "queue": list(queue), "current": current, "worktree": worktree, "eventsDir": f"x/{lid}",
-          "session": {"short": short, "uuid": f"uuid-{short}" if short else None,
-                      "model": "claude-sonnet-5-5" if short else None},
-          "sessionsUsed": [], "missionsDone": [], "hold": None}
+def lane(lid, queue, current=None, worktree=None, thread=None, **kw):
+    ln = {"id": lid, "queue": list(queue), "current": current, "worktree": worktree,
+          "worker": {"threadId": thread,
+                     "tier": "medium" if thread else None, "mission": current if thread else None},
+          "workersUsed": [], "missionsDone": [], "hold": None}
     ln.update(kw)
     return ln
 
 
 def state(missions, lanes, **config):
-    cfg = {"baseBranch": "staging", "delivery": "pr", "testCommand": "make test", "maxSessions": 3,
-           "draining": False, "review": {"timeoutMin": 30, "selfTag": "🤖 Claude:"},
-           "jira": {"doneOnMerge": "automation"}}
-    cfg.update(config)
-    return {"schemaVersion": 2, "source": {}, "config": cfg, "doneKeys": [], "missions": missions, "lanes": lanes}
+    config.setdefault("draining", False)
+    return {"schemaVersion": 3, "source": {}, "config": base_config(**config), "doneKeys": [],
+            "missions": missions, "lanes": lanes}
 
 
 MERGED_REPORT = """STATUS: merged

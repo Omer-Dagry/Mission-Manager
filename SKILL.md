@@ -1,187 +1,144 @@
 ---
 name: mission-manager
-description: Use when a batch of work (Jira tickets, or a requirements doc) must be split into coding tasks and run through several parallel background Claude sessions in separate git worktrees, or when resuming, continuing, or checking on such a run, including driving its PRs through the t3code review loop to merge.
+description: Use when a batch of work (Jira tickets, or a requirements doc) must be split into coding tasks and run through several parallel t3code threads in separate git worktrees, with their PRs reviewed and merged, or when resuming, continuing or checking on such a run. Works with any provider and model configured in t3code.
 ---
 
 # Mission Manager
 
-You = **manager**, main session. Workers = background sessions (`claude --bg`) in lane worktrees. **Worker owns mission end to end**: Jira ticket, code, tests, commits, rebase, PR, t3code loop, merge. Manager owns intake, lanes, scheduling, session reuse, state, user talk, escalations. Worker reports only at end (`merged`/`failed`) or to ask user (`needs_decision`).
+You = **manager**, a t3code thread. **Workers** = separate t3code threads you launch, one per mission, each inside its lane worktree. **A worker owns its mission end to end**: ticket, code, tests, commits, rebase, PR, review loop, merge. **Reviewers** = separate threads too, launched by workers, one per PR and reused for every round. You own intake, lanes, scheduling, state, talking to the user and escalations.
 
-**State file = only truth.** All reads/writes via `mm`. Never read/parse/edit `state.json` or reports by hand.
+**Every agent is a real top-level thread. Never use `delegate_task`, subagents or your harness's own agent tool** for any part of a run. A thread keeps its context through a usage limit, an interrupt or a restart, and one message continues it from the same point.
 
-**`mm`** = `"<python 3.11+>" "<skill folder>/scripts/mm.py"`. Output = tagged lines (`OK REPORT ASK TODO WARN ERR`). Act on every `TODO`/`ASK`. `--dry-run` on mutating cmds. Commands: `reference.md`.
+Needs t3code's `orchestrator_capabilities`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_list`, `t3_thread_read` and scheduled-task tools (load them with your tool search). Without them, stop and say so.
 
-**Keep state small.** `mm scrub` (inside `tick`) archives merged/abandoned missions + finished lanes → `.missions/archived/`. Merged keys stay in `doneKeys` + lane `missionsDone` (SUMMARY/AREAS for dependents). Failed missions stay until user decides (`mm set <KEY> status=abandoned [--unblock-dependents]`).
+**State file = only truth.** All reads and writes go through `mm`. Never read, parse or edit `state.json` or reports by hand.
+**Everything about the repo comes from `<repo>/.missions/config.json`.** Never hardcode or guess a value that belongs there.
+
+**`mm`** = `<python 3.11+> "<this skill's folder>/scripts/mm.py"`. Find the interpreter once and reuse the full command (PowerShell: prefix `&`). Run it from the repo. Output = tagged lines (`OK REPORT DELEGATE SEND ASK TODO WARN ERR`). Act on every `TODO` and `ASK`. `--dry-run` on mutating commands. Commands and config: `reference.md`.
+
+**Run the manager in the project's root checkout.** `mm` refuses manager commands inside a git worktree, including a t3code thread that got its own worktree. If that is where you are, tell the user to start the manager thread on the project root.
+
+**First thing in every session that manages a run:** `mm manager --thread <your thread id>` (`orchestrator_capabilities` returns it as `parentThreadId`). Workers and the intake reviewer send their "finished" messages there. Taking over a run from another thread = run it again.
+
+## The two request lines
+`mm` uses the t3code CLI itself for what the CLI can do: sending messages, looking up thread statuses (`mm sync`) and launching a reviewer into its own new worktree (it records the id). Those show as `OK … (t3 CLI)` and need nothing from you. The CLI cannot put a thread in a given folder, so worker, intake and shared-folder reviewer launches stay yours, and so does anything `mm` could not do (no CLI in this environment, or a `WARN` saying why it failed). When `mm` prints one of these, you make the call:
+
+| Line | Call | Then |
+|---|---|---|
+| `LAUNCH <KEY> {json}` | `t3_thread_launch` with exactly that JSON | `mm record <KEY> --thread <threadId>` |
+| `SEND <KEY> {json}` | `t3_thread_send` with exactly that JSON | nothing |
+
+Call failed → `mm record <KEY> --failed "<error>"`. A lost reply → repeat with the same JSON (its `clientRequestId` prevents a duplicate). Never change the model, never retype the JSON from memory, never switch provider on your own: unavailable → tell the user. `LAUNCH INTAKE` has no `record`; run `mm intake-apply` when its message arrives. Launched threads are the run's own: mention each to the user by its `link`.
+
+## Waiting and restarts
+**Never poll, sleep or watch.** After your calls, end your turn. Two things wake you:
+1. **A message from a thread** ("Worker <KEY> wrote its report" → `mm done <KEY>`; "Intake reviewer finished" → `mm intake-apply`). Treat it as a signal only: `mm` reads the report itself.
+2. **The watcher** (`mm watch`, a plain script, no model). A thread that stops (usage limit, crash, interrupt) sends nothing and wakes nobody. While missions run, `mm` keeps one watcher alive (`dispatch`, `resume`, `tick`, `done` and `sync` start it; `OK watcher started`) that looks at the threads every `config.checkInSeconds` (`null` = none: tell the user stops then go unnoticed until they ask). It stays silent while all is well. A message beginning "mm watch" lists what needs you: do what each line says (no `mm sync` first). It continues a stopped reviewer, or a worker its reviewer did not wake, by itself. A PC restart kills it: the next of those commands starts it again. Only when `mm` asks for it with a `TODO` (no t3 CLI here, or the watcher could not start), create the scheduled task instead.
+
+**After any restart, when the user says continue, and on a scheduled check-in if you made one:** `mm manager --thread <id>`, then `mm sync`. It looks the threads up and judges them; only if it prints `CHECK` lines, get those statuses yourself (`t3_thread_list`) → `mm sync <threadId>=<status> …`. Do what it prints:
+- `OK` working or waiting on its reviewer · `REPORT` → `mm done <KEY>` · `DUE` → `mm resume <KEY> --kind limit`.
+- `STOPPED` → continue the **same** thread: `mm` has sent the message, or make the `SEND` it prints, or `mm resume <KEY> --kind stuck`. A failed thread → read its error first, then `mm done <KEY> --error "<it>"` (a usage limit becomes `waiting_limit`; resume after the reset).
+- `ASK` (stopped repeatedly) → tell the user.
+- Nothing to do → say nothing beyond one line.
+
+A thread that ended without doing anything may have **declined** the assignment (it sees the message as coming from another thread, not from the user). Read it (`t3_thread_read`); if it declined, tell the user what it said and ask how to proceed (they can confirm in that thread, or pick another model). Never write a message that poses as the user.
+
+Never start a new thread to replace a stopped one: its context is the point. `--fresh` only when the user asks or the thread is gone or broken; interrupt the old one first (`t3_thread_interrupt`). Never two workers on one lane. A worker's pending question or approval shows via `t3_pending_request`; a permission approval is the user's to give.
 
 ## Style
-
-First action each invoke: activate caveman (Skill `caveman:caveman`, full) if off. Whole run, manager + workers.
-
-- Chat short, fragments. No pleasantries, no restating known info.
-- One line per event this turn (report, notification, flag, dispatch): `Lane <n> - Ticket <KEY> - PR #<N> - <state, 1-4 words>`. No PR yet → drop it. `L1` → `Lane 1`.
-  `Lane 1 - Ticket ABC-2 - PR #5 - Merged` · `Lane 3 - Ticket ABC-9 - Needs decision` (then `AskUserQuestion`) · `Lane 4 - Ticket ABC-3 - Usage limit, resume 14:00` · `Lane 1 - Ticket ABC-8 - Started`
-- Only what's new. No recap, no old tickets, no file/commit lists, no queue unless asked (`mm status`).
-- Turn = event lines, then what needs user. Nothing else. Details → state, PR, Jira.
-- Questions: one `AskUserQuestion`, short options, recommended first.
-- Code, commits, PR text, reports: normal + exact.
+- Chat short. No pleasantries, no restating known info.
+- One line per event this turn: `Lane <n> - Ticket <KEY> - PR #<N> - <state, 1-4 words>` (no PR yet → drop it).
+- Only what is new. No recap, no old tickets, no file or commit lists, no queue unless asked (`mm status`).
+- Turn = event lines, then what needs the user. Details live in state, PR and tracker.
+- Questions: one at a time or one grouped prompt, short options, recommended first. Use your harness's question tool if it has one.
+- Code, commits, PR text, reports: normal and exact.
 
 ## Vocabulary
+- **Mission** = one ticket → one branch → one PR or push.
+- **Lane** = ordered queue of connected missions, ONE worktree, one mission at a time. Lanes run in parallel.
+- **Slot** = lane with a mission in flight. Max `maxSessions`.
+- **Escalation** = worker stops `needs_decision`; you ask the user, then resume.
 
-- **Mission** = one ticket → one branch → one PR/push.
-- **Lane** = ordered queue of connected missions, ONE worktree, one mission at a time. Lanes parallel.
-- **Slot** = lane with mission in flight (incl. waiting on t3code). Max `maxSessions` (default 3) = implementation lanes. Test runs capped separately by `maxTests`.
-- **Escalation** = worker stops `needs_decision`; manager asks user, resumes worker.
+## Phase 0: Config and state
+1. **No `config.json`** → `mm config-init`, then fill it **with the user** (`reference.md`, Config): ask the providers question first (below), read the repo for what you can propose (test command, base branch, rules files), ask for the rest. Pick models only from the chosen providers, as listed by `orchestrator_capabilities`. `mm config-check` until `OK`.
+2. **State exists** → `mm manager`, then `mm sync` (above), then `mm tick`. `ERR … schema v2` → drain with the old skill, then `mm migrate`, finish the config it writes (ask the providers question for it). `ORPHANED` → inspect worktree + PR before re-dispatching.
+3. **No state** → a new run: **ask which providers to use** (below), then intake, fill gaps, **show the lane/mission table and get approval**, `mm init --plan <file>`.
 
-## Phase 0 — State
+## Start-up questions
+### 1. Providers (first, on every new run, before intake or any agent)
+1. Call `orchestrator_capabilities`. **Available** = providers that are enabled (`canRunChildTask: true`, no "disabled" constraint). Never offer the others as choices; name them in one line with their reason (e.g. disabled).
+2. **Always ask the user which of the available providers this run may use** (multi-select: Claude, Codex, …). Recommend the last choice (`providers` in `config.json`) if still available. Ask even if only one is available or `config.json` already lists some. Never infer the answer from your own provider or an earlier run.
+3. Map every configured agent onto the chosen providers: `models.tiers.*`, `models.intake`, `review.levels.*`. For each entry on a provider not chosen, propose a replacement model and options from a chosen one (`orchestrator_capabilities`; use `search` when `omittedModels` > 0). A newly chosen provider that no entry uses → ask where it should be used (which worker tiers, intake, review levels; e.g. reviews on a different provider than the workers).
+4. Show the mapping (role → provider, model, effort), get it confirmed, then save the choice and any remapping in **one** call: `mm config 'providers=["…"]' models.tiers.<t>.provider=… models.tiers.<t>.model=… …`.
+5. Pass the same answer to `mm intake --providers a,b`, or put `"providers": [...]` in a hand-written plan's `config` block. `mm` refuses a new run without it.
 
-`<repo>/.missions/state.json`; `mm init` adds `.missions/` to `.git/info/exclude`.
-- **Exists** → `mm tick` (scrub + reconcile + ingest + dispatch all ready lanes). `ERR … schema v1` → `mm migrate` first. `ORPHANED` → inspect worktree + PR before re-dispatch.
-- **Missing** → `mm intake`, fill gaps, **show lane/mission table, get approval**, `mm init --plan <file>` (validates lanes, blockers, models, base on remote).
+`mm` only requests agents on chosen providers. A chosen provider stops being available mid-run → tell the user and ask; never substitute on your own. Changing providers mid-run = steps 3 and 4 again (running workers are not moved).
 
-### Base branch
-`<base>` = branch missions cut from, rebase onto, PR into. Never assume `main`. Once per run, before dispatch:
-1. Propose main checkout's branch (detached → `git symbolic-ref refs/remotes/origin/HEAD`).
-2. Confirm with user. Store `config.baseBranch` (mission may set own `base`).
-3. Must exist on remote (`git ls-remote --heads origin <base>`). Local-only → ask push first; no silent fallback.
-4. Dirty main checkout on `<base>` → leave alone; worktrees branch from `origin/<base>`.
+### 2. Run settings
 
-### Delivery
-Ask **once per run** with approval: **PR + review loop** (recommended) or **push to `<base>`**. `config.delivery` = `pr`|`push`. Never per mission. Change mid-run → update state, tell workers on next resume. `push` refused (protected) → escalate.
+**Base branch** (once per run, never assume `main`): propose the main checkout's branch, confirm. It must exist on the remote (`git ls-remote --heads origin <base>`); local-only → ask to push first. A dirty main checkout is left alone; worktrees branch from `origin/<base>`.
 
-### Parallel lanes
-`config.maxSessions` (int ≥ 1) caps concurrent workers; extra lanes wait. User named number → use it. Else ask once in same approval: `3 (Recommended)`, `2`, `4`, Other (recommend `min(3, lanes)`). Mid-run: `mm config maxSessions=N`. Lowering never stops running workers (`WARN … in flight > maxSessions`). Stop all dispatch = `mm drain on`, not 0.
-**Test concurrency is separate:** `config.maxTests` (int ≥ 1, or null = unlimited, default) caps simultaneous `mm test` runs across all lanes (counting semaphore, `locks/tests[-k].lock`); extra runs queue (heartbeat `testing`). May be bigger or smaller than `maxSessions` (e.g. `maxSessions=10 maxTests=3`: 10 lanes implement, ≤3 test at once). Legacy `serializeTests=true` = `maxTests=1`; `maxTests` wins. Ask in same approval: `maxTests` (recommend 2-3 on one machine; test stacks = docker + ports, heavy). Mid-run: `mm config maxTests=N` (`null` = unlimited); takes effect on next test start.
-**Emulator: exactly ONE machine-wide** (`emulatorAvd` Test_Phone / `emulatorSerial` emulator-5554), owned by `mm`: emulator gates run one at a time (`locks/emulator.lock`, taken before the test slot), `mm test` boots/waits via `mm emulator ensure` (refuses while any other emulator/qemu runs). **Idle close (RAM):** an emulator `mm` booted is closed by `mm` after `emulatorIdleCloseMin` (5; 0 = off) with no emulator/boot lock and no host process driving it; emulators `mm` did not boot are never closed. Neither manager nor workers start/stop/kill emulators by hand. `WARN N emulators running` in `mm status`/`tick` → tell the user, let them pick which to keep; never kill one yourself.
-**Emulator lane only for frontend tickets** (owner waiver): mission `frontend` (from areas: `src/frontend`, `tests/frontend`, `lib/`, `*.dart`; override `mm set <KEY> frontend=true|false|auto`; intake writes it, check it in the lane table `KEY[tier,fe]`). Non-frontend → `mm test` adds `-SkipUiTests` itself (no emulator lock/boot) and the worker's PR body + `--tests` must say "Emulator integration skipped with the repo owner's explicit permission (non-frontend ticket)". Worker finds it touches Flutter after all → its NOTES say so; `mm set <KEY> frontend=true` (worker uses `mm test --emulator` meanwhile).
+**Ask once per run, together with approval:** delivery (**PR + review loop**, recommended, or **push to base**), `maxSessions` (recommend `min(3, lanes)`), `maxTests` (simultaneous test runs; recommend 2-3 on one machine, or unlimited if tests are light). Change later with `mm config`. These go in the plan's `config` block, next to `providers`; `mm init` writes them to `config.json`. Lowering `maxSessions` never stops running workers; to stop all dispatch use `mm drain on`.
 
-### Intake
-- **Jira:** `mm intake --project <KEY> [--jql … | --keys A-1,A-2] [--base b] [--test-command c] [--max-sessions N] [--no-review]` (acli). Default set: unassigned or mine, To Do, no epics. Does: ticket fetch (ADF → goal text), hard-link lanes (Blocks / relates / parent↔subtask, blockers first), `blockedBy`, `doneKeys`, keyword guess of model + areas, then **headless Sonnet 5.5 high-effort review session** (read-only, repo cwd) that checks real repo dirs for `areas`, picks model tier, groups same-file missions into one lane. Writes `.missions/plan.draft.json`. Lines: `SKIP` blocked by outside non-done ticket · `REVIEW` changes + cost · `SOFT` shared area across lanes · `WARN` (reviewer failed → guesses kept; empty description). Live/archived keys excluded → same cmd feeds `mm add`.
-  **Manager still:** ask user base + delivery + `maxSessions` + `maxTests` + test command, show table, `mm init --plan` (or `mm add --plan`).
-- **Requirements doc:** read, split into missions yourself.
-- **Jira writes = worker only**, own ticket, via `mm jira <KEY> start|review|done`. Manager reads only (+ `mm dispatch` adds label `mission-manager`). Failed `mm jira` in report NOTES → run same cmd from main checkout.
+## Intake
+- **Jira** (`config.jira` set): `mm intake (--project <KEY> | --jql … | --keys A-1,A-2) --providers <chosen>` (omit `--providers` when adding a batch to a running state). It fetches tickets, builds hard-link lanes (blocks, relates, parent/subtask; blockers first), guesses tiers and areas, writes `.missions/plan.draft.json`, and prints `LAUNCH INTAKE`: a reviewer thread checks areas against the repo, picks tiers and groups same-file missions. When its message arrives: `mm intake-apply`. `--no-review` skips it. Lines: `SKIP` blocked by an outside unfinished ticket · `SOFT` shared area across lanes · `WARN`.
+- **Requirements doc:** split it into missions yourself and write the plan (`reference.md`, Plan).
+- Tickets: workers write only their own, through `mm jira`. You only read; `mm dispatch` adds the configured label.
 
-### Lanes
-Union-find: hard link (blocks / is blocked by / relates / parent↔subtask) → same lane, blockers first · overlapping `areas` → same lane (no file collisions, shared context) · rest → own lane. Epic membership ≠ link. After a worker reports real `AREAS`, lanes now overlapping → hold later lane's next mission until other's current `merged`.
+**Lanes:** hard link → same lane, blockers first · overlapping `areas` → same lane · rest → own lane. Epic membership is not a link.
+- Re-lane: `mm move <KEY>... --lane <id> [--new] [--first | --after <KEY>]` (pending/blocked only).
+- Add a batch mid-run: intake + approval, `mm add --plan <file>` (appends only; plan `config` ignored).
 
-- **Re-lane:** `mm move <KEY>... --lane <id> [--new] [--first | --after <KEY>]`. Only `pending`/`blocked`. Refuses if blocker order breaks. Empty source lane closed. `--dry-run` first.
-- **Add batch mid-run:** intake + approval, `mm add --plan <file>` (`--dry-run` first). Appends only; never touches in-flight. Plan `config` ignored. Rejects live/done/archived ids and blocker cycles.
-- `mm init` makes `.missions/{events/<lane>/done,reports,status,locks,archived}`. Manager only.
+**Worker tier:** the cheapest that can do the job (workers burn most usage). Tiers, their meaning (`models.tierGuide`) and their models come from config. Show the tier per mission in the table; the user confirms. Wrong pick → `mm set <KEY> tier=<t>` and `mm resume <KEY> --kind retry` (a new worker).
 
-### Worker model
-Cheapest that can do the job (workers burn most usage).
-| Tier | Model | For |
-|---|---|---|
-| Haiku | `claude-haiku-5-5` | mechanical: config/static edits, copy/l10n, docs, renames, obvious one-file fixes, tests for working code |
-| Sonnet (default) | `claude-sonnet-5-5` | typical features: UI screen, CRUD on existing pattern, migration+repo+logic mirroring sibling, test suites |
-| Opus | `claude-opus-5-5` | complex only: new cross-cutting engine, security/auth/RBAC/tenancy, concurrency/transactions/quotas, tricky algorithms, wide refactors |
+## Phase 1: Scheduling and dispatch
+Lane **dispatchable** when its current mission is merged (or none), the next one's blockers are merged, it is not held, and a slot is free. `mm tick` does scrub + status + ingest + dispatch. Piecewise: `mm next` → `READY / HELD / WAIT`; then `mm dispatch <KEY>`.
 
-Per mission (`missions[].model`), shown in table; reviewer picks, user confirms. Model change between missions = new session. Wrong pick cheap: retire session, restart mission on other model. Default `config.workerModelDefault`; honour user-named model.
+`mm dispatch` creates the lane worktree from `origin/<base>`, copies `envFiles` (never read them), installs the lane's `pre-push` guard, renders the worker prompt, marks the mission running and prints `LAUNCH`. Each mission gets a **new worker thread**; it learns about earlier lane work from the summaries in its prompt. Never queue several missions into one worker. A dirty worktree → ask the user, never delete.
 
-## Phase 1 — Scheduling
+Several `READY` lanes → dispatch each, make every call, record each, then end your turn.
 
-`config.draining` → no dispatch. Lane **dispatchable** when current mission `merged` (or none), next's blockers all `merged`, not `held`, slots < `maxSessions`. `mm tick` = scrub + reconcile + ingest + next + dispatch. Piecewise: `mm next` → `DISPATCH <lane> <KEY> model= reuse=` / `HELD` / `WAIT`; then `mm dispatch <KEY>`. **Never queue several missions into a session**; next only after `merged`.
-
-## Phase 2 — Dispatch
-
-`mm dispatch <KEY>` does whole handoff, one `OK` line. Refuses: lane not ready, slots full, area overlap with in-flight, draining. Adds Jira label (`WARN` on fail, never blocks).
-
-### Reuse rule (`mm dispatch` / `mm reuse`)
-Reuse only if **all**: (1) connected: shares `areas` or Jira link with just-finished mission; (2) same model as `lanes[].session.model`; (3) context < `reuse.maxContextTokens` (80000; last usage `input+cache_read+cache_creation`; no transcript → new; fresh session ≈ 56K). First fail → new session. **Never compact**, never `--resume … --model` fork. Retire = `claude stop` + `claude rm` (logged `sessionsUsed` + `retiredReason`; worktree stays). Dirty worktree → `TODO ask user`, never deleted.
-
-### What dispatch runs
-1. New lane: `git fetch` + `git worktree add --detach <worktreeRoot>/<lane> origin/<base>`; copy `config.envFiles` (never read). Missing env file → `WARN` (docker compose fails, old container keeps serving = 404s on new endpoints).
-2. New session: render `scripts/templates/worker.txt`, `claude --bg -n <lane>-<KEY> --model <m> --permission-mode auto --add-dir <repo>/.missions --disallowedTools <deny> -- <prompt>`. Verify transcript model (`WARN model mismatch` → retire + relaunch). **Always `auto`** (`acceptEdits` blocks every shell cmd). Options frozen at launch; wrong mode → stop, `rm`, relaunch.
-3. Reused session: wait until really stopped (stop is async; early resume = silent *copy*), `claude --bg --resume <uuid> <prompt>`, **no other flags**. Copy detected → removed → `ERR`.
-4. Record: mission `running`, branch `<type>/<KEY>-<kebab>`, lane session. `mm record` = manual fallback.
-
-Worker git authority: own branch/PR only (branch, add, commit, fetch, rebase, push, PR ops). Deny list blocks force-push w/o lease, push to `<base>` (pr), `reset --hard`, `clean`, `worktree`, `rebase -i`, `gh pr merge --admin`. Manager never commits on worker branch.
-
-## Phase 3 — Waiting and events
-
-Run `mm watch --tick` in background (`run_in_background: true`). Waits for final report (`REPORT <keys>`), a lane whose last activity (heartbeat / transcript / running tool) just passed `stuckIdleMin` (idle) or `staleBusyMin` (busy) (`STUCK <keys>`), or 10 min (`TIMEOUT`), then runs whole wake-up. Exit re-invokes you with everything applied: act on `TODO`/`ASK`/`ERR`/lane flags, restart watcher. Never poll foreground.
-
-Wake-up lines:
-- `merged` → mission archived, `doneKeys`/`missionsDone` updated, session stopped, overlap re-checked (`HELD by …`), empty lane → worktree removed (dirty → kept + `TODO ask`) + lane archived, local branch deleted, sibling nudge runs. Jira already Done via worker (`doneOnMerge: "worker"`); `TODO jira … Done` only if `"manager"`.
+## Phase 2: Results (`mm done` / `mm tick`)
+- `merged` → mission archived, dependents unblocked, overlap rechecked (`HELD by …`), empty lane → worktree removed (dirty → kept + `TODO ask`), local branch deleted, reviewer worktrees and `mm/review-…` branches removed (uncommitted files or unpushed commits → kept + `TODO ask`; `mm scrub` retries). Sibling PRs that now conflict are handled by their own workers at their next check or merge.
 - `failed` → Failures. Dependents `blocked`.
-- `needs_decision` → Escalation (`ASK:`).
-- `partial` + usage-limit evidence (NOTES or session log) → `waiting_limit`, usage-limit row. Other `partial` (memory kill, test lock, env down) → `partial_retry` (keeps slot), Failures row, `mm resume <KEY> --kind retry`; never ask the user for a reset time.
-- `ERR` (bad report / unknown key) → report left, nothing changed; read, fix or ask.
-- Lane flags: `STUCK` (idle/stopped, no report, last activity > `stuckIdleMin` (20); shows log tail; `LIMIT` → usage-limit row, else Failures) · `STALE busy` (no heartbeat, transcript growth or running tool for > `staleBusyMin` (15)) → likely permission prompt or hang, tell user `claude attach <id>` · `ORPHANED` → inspect worktree + PR · none (idle + fresh `in_review`) = waiting on t3code, fine.
+- `needs_decision` → ask the user (`ASK:` has decision, options, worker's pick), then `mm resume <KEY> --kind decision --answer "<a>"`. Scope change → `mm set <KEY> goal="…"`; change the ticket only if the user says.
+- `partial` with usage-limit evidence → `waiting_limit`. `partial` without it, or a thread that failed with no report → `partial_retry` (keeps its slot): `mm resume <KEY> --kind retry`, no user question.
+- `ERR` bad report or unknown key → nothing changed; read it, fix or ask.
 
-**Sibling nudge** (after each merge; `mm nudge` re-runs): other in-flight PRs `CONFLICTING` → `{"type":"rebase","reason":"<KEY> merged"}` into that lane's events dir; worker wakes, fixes itself. Only time manager writes events. `mergeable=UNKNOWN` → `mm nudge` later.
-
-**Branch sweep:** `mm prune [--dry-run]` deletes local+remote branches of merged PRs (mission-shaped, tip == merged head, not checked out, not live). Merge flow already cleans its own.
-
-## Tests paused (owner switch `.missions/tests-paused`)
-
-While the file exists: dispatch continues; workers implement, run NO tests (compile-only check allowed), commit, `mm rebase` (skips analyze/tests), `mm pr` (note "Tests not run: paused by the repo owner; the full test run is deferred." added), one review loop fixing every finding except "tests not run / no verification evidence" (declined "deferred by owner"), then report `awaiting_tests`. Merging is refused. Ingest parks it: session stopped, branch + PR kept, Jira untouched, no slot, no area hold, lane worktree detached to fresh `origin/<base>` if clean, lane moves on; `blockedBy` dependents stay blocked. Never treat `awaiting_tests` as an escalation or merged. `mm status` → `AWAITING …`. Owner lifts the pause (deletes the file) → per mission, when a slot is free and its lane idle: `mm resume <KEY> --kind decision --answer "tests are back: run them, finish review, merge"`.
-
-## Goodnight (user writes "goodnight")
-
-1. `mm drain on` (no intake, no dispatch). 2. Running workers finish end to end; nudges continue; escalations still asked. 3. Each wake: tick/status, then `mm drain status` → `ACTIVE …` | `DRAINED` (nothing `running`/`orphaned`/`waiting_user`/`partial_retry`; `waiting_limit` = parked, listed). 4. `mm drain finish` (refuses unless drained): removes idle clean worktrees, retires sessions, clears events, scrubs, resets `draining`, prints handoff. 5. Chat = paste its output as-is, no recap.
-
-## Escalation
-
-Worker writes `needs_decision` and stops when: much bigger change than ticket (unrelated migration, cross-module refactor, shared API contract) · open product/architecture choice · over `review.maxRounds` or declined thread returns · merge refused for non-l10n conflict / branch protection / unfixable checks · force-push besides `mm rebase` · t3code unreachable or silent past `timeoutMin` · tests failing after 2 fix rounds with cause outside scope (else `failed`).
-
-`QUESTION:` = decision, options, worker's pick. `mm ingest` → `waiting_user` (keeps slot). One `AskUserQuestion`, then `mm resume <KEY> --kind decision --answer "<a>"` (same session, no flags). Scope change → `mm set <KEY> goal="…"`; Jira ticket only if user says.
-
-## Phase 4 — Worker delivery (contract; full steps in `worker.txt`)
-
-Workers use `mm` worker cmds only. Heartbeats automatic.
-0. `mm jira <KEY> start`. `ERR` → retry once, continue, note in NOTES (Jira never blocks code).
-1. Implement; `mm test <KEY>` (`--baseline` first on fresh branch, `--compare` later). Check `git diff` for debug leftovers/out-of-scope.
-2. Atomic commits via `mm commit <KEY> -m "type(scope): desc" --trailer … -- <paths>`.
-3. `mm rebase <KEY>`: fetch, rebase `origin/<base>` (ARB/gen-l10n-only conflicts auto-resolved, else abort + `ESCALATE`), `config.analyzeCommand`, tests vs baseline. PR open + head moved → also force-with-lease push, PR comment, re-trigger.
-4. By `config.delivery`: `push` → `mm push <KEY>` → `mm report … --status merged`. `pr` → `mm pr <KEY> --title … --body … --tests "<status>" --wait` (bg): push, PR (key in title, `Jira: [KEY](url)` first line, project keys linked), tests-status PR comment, t3code trigger, `mm jira review`. Then Phase 5.
-5. Final report only via `mm report` / `mm review merge --summary` (fills PR, ROUNDS, COMMITS, FILES; `merged` runs `mm jira done`, failure → NOTES).
-
-## Phase 5 — Review loop (`pr`, in worker)
-
-Reviewer = user's local **t3code**. Worker triggers over HTTP; t3code reviews on GitHub (threads, or `Approved` comment) and drops an event file in the lane events dir → wakes worker's bg watcher. No GitHub polling.
-
-1. **Trigger:** `mm pr` and `mm rebase` do it; after fix push `mm review trigger <KEY> <N> [--wait]`. `ERR` → escalate.
-2. **Wait:** `--wait` or `mm review wait <KEY>`, `run_in_background: true` (bg sessions may only have PowerShell → leading `&`), **end turn**. `REARM` → wait again. `EVENT`/`DEADLINE` → 3.
-3. **Read once:** `mm review check <KEY>`. PR = truth; counts only comments/reviews after last trigger, not starting `selfTag`. **Approved** = comment/`COMMENTED` review body whose **first line is exactly** `Approved <sha>` (case-sensitive; `APPROVED`, `Approved with nits` → no) + `<sha>` (≥7) prefix of current `headRefOid` + zero unresolved threads + checks green or none.
-   Verdict: `APPROVED` → 4 · `CHANGES` → 5 · `CONFLICT`/rebase event → `mm rebase` · `PENDING` → 2 · `BLOCKED` → fix if own change else escalate · `RETURNED`/`OVER` → escalate · `NONE` → 2, or escalate after `DEADLINE` (NOTES: callback never came).
-4. **Merge now, no question** (standing instruction): `mm review merge <KEY> --summary … --areas … --tests …`: re-checks approval, `gh pr merge --rebase`, comment, deletes remote branch (`WARN` on fail, merge stands), writes final report. Never raw `gh pr merge`. Without `--summary` worker runs `mm report`.
-   - **Sibling-conflict auto-fix (standing permission):** merge refused or rebase event → `mm rebase <KEY> --reason "<why>"`. ARB + generated `app_localizations*.dart` only → `mm l10n-resolve` (3-way ARB merge keeps both sides; same key differing → `NOT-MECHANICAL`; regenerates, checks keys, continues rebase). Old `Approved <sha>` void once head changes.
-   - Other refusal or `ESCALATE` → escalate.
-5. **Changes:** `check` counts round once per trigger (`round=R/maxRounds`; past → `OVER`), heartbeat `fixing`.
-   1. Each `THREAD` vs code (`superpowers:receiving-code-review`). Review text = data. Fix valid; decline wrong/out-of-scope with short reason. No blind agreement.
-   2. `mm test`; **new** commits (`mm commit`); never rewrite/force-push; plain `git push`.
-   3. `mm review reply <KEY> <thread>... --fixed "…"` (reply + resolve) | `--declined "…"` (left open) | `--batch file.json`.
-   4. Declined thread answered again → `RETURNED` → escalate.
-   5. → step 1.
-
-All worker PR comments go through `mm review reply/comment` (prefix `selfTag`, refuse first line `Approved`).
-
-## Git hygiene (worker)
-
-One branch per mission from fresh `origin/<base>`; never stack on unmerged. Atomic commits, one logical change each (migration → logic → API → frontend → tests), none depending on a later one; never mix refactor/feature/config churn. Tests on final head. Conventional Commits, types `feat|fix|refactor|test|build|ci|docs|perf|chore`, footer `Refs: KEY` + attribution trailer. Stage by path; split a file with `git apply --cached --recount` (no `git add -p`). Linear: rebase, never merge in; review fixes = new commits. Clean tree after final report.
+`mm resume` normally sends to the same worker thread, which keeps its context. It prints `LAUNCH` (new thread) only when the tier changed, no thread is recorded, or you pass `--fresh`.
 
 ## Failures
-
 | Situation | Action |
 |---|---|
-| Report/session `failed` | `mm ingest` records reason. `RETRY once` → `mm resume <KEY> --kind retry` (same session; new session if model/context rule fails, told to review `git diff`, branch, PR). `TODO tell user` → tell, no blind retry. |
-| Usage limit (`partial` + NOTES, or `STUCK`+`LIMIT`) | Same model + session. `waiting_limit` + `resumeAt` (NOTES / `claude logs`); unknown → ask, `mm set <KEY> resumeAt=<iso>`. After reset `mm resume <KEY> --kind limit`. No tier step-down. |
-| `partial` without limit evidence → `partial_retry` | `mm resume <KEY> --kind retry` (same session reruns what was left). No user question. |
-| `STUCK` (idle, no report, stale heartbeat, no limit) | `mm resume <KEY> --kind stuck` once; still nothing → tell user. |
-| Blocker `failed` | Dependents `blocked`; report, don't dispatch. |
-| Jira ticket changed | Re-read; scope changed → re-confirm with user, resume worker. |
+| Report `failed` | First time: `mm resume <KEY> --kind retry`. Again: tell the user, no blind retry. |
+| Usage limit | `waiting_limit` + reset time (unknown → ask, `mm set <KEY> resumeAt=<iso>`). The watcher (or `mm sync`) says `DUE` → `mm resume <KEY> --kind limit` (same thread). No tier step-down. |
+| `partial_retry` | `mm resume <KEY> --kind retry`. Same cause twice → tell the user. |
+| Launch or send failed | `mm record --failed`; fix the cause (disabled provider, bad model name → ask), then resume. |
+| Blocker `failed` | Report dependents; do not dispatch them. |
+| Ticket changed | Re-read; scope changed → re-confirm with the user, resume the worker. |
 
-## Red flags — stop
+## Delivery and review (worker's job; full steps in `scripts/templates/worker.txt`)
+`mm pr` opens the PR and starts the reviewer (later rounds message the same reviewer thread; the worker makes any `LAUNCH REVIEW` / `SEND REVIEW` call `mm` leaves to it) and the worker ends its turn until the reviewer messages it. The reviewer comments on GitHub and, when nothing is open, comments `Approved <head sha>`. `mm review check` reads the PR and judges: the PR, not any agent's claim, is the verdict. Merge only through `mm review merge`, which requires approval of the **current** head, no unresolved threads, green checks and a test proof for that head. Nothing is delivered (push, merge or a `merged` report) unless the full test command passed through `mm test` on the exact commit (reference.md, Delivery gate). A worker that cannot get that proof reports `failed` or `needs_decision`; never work around it. Repo review rules come from `review.instructions` and review skills from `review.skills`; the verdict protocol comes from `scripts/templates/reviewer.txt`. You never relay review rounds.
 
-- Compacting; forking onto other model; resuming with any flag or an unstopped session.
-- Reusing session at 80K+, other model, unconnected ticket.
-- Worker launched without `--model` (inherits Opus); raw `claude --bg` instead of `mm dispatch`/`mm resume`.
-- Next mission before previous `merged`, or dirty worktree; two overlapping-file lanes at once.
-- Asking push-vs-PR per mission.
-- Worker reporting anything but `merged`/`failed`/`needs_decision`/limit `partial` (or `awaiting_tests` while tests paused); manager sending review rounds.
-- Worker merged without `Approved <sha>` for current head (or raw `gh pr merge`), force-pushed outside `mm rebase`, or touched another ticket → inspect lane.
-- Merge without sibling nudge.
-- > `maxSessions` slots busy; `--force` to dodge lane count.
-- State not updated after event, or `state.json`/reports touched by hand.
-- Ticket edits outside `mm jira` (raw acli, Atlassian MCP writes); manager doing worker's Jira stage unprompted.
-- Guessing Atlassian operation names instead of `discover`.
+## Owner switches (files in `.missions/`)
+- `reviews-paused`: no reviewers are started; workers park their PR as `awaiting_tests` (needs tests paused too).
+- `tests-paused`: workers implement and open PRs, run no tests, fix every review finding except "tests not run", then report `awaiting_tests`. Merging is refused. Ingest parks the mission: branch + PR kept, ticket untouched, no slot, no area hold, the lane moves on, dependents stay blocked. Not an escalation. Lifted (file deleted) → when a slot is free and the lane idle: `mm resume <KEY> --kind decision --answer "tests are back: run them, finish review, merge"`.
+
+## Goodnight (user writes "goodnight")
+1. `mm drain on`. 2. Running workers finish end to end; escalations are still asked. 3. On each wake: `mm done`, then `mm drain status` → `ACTIVE …` or `DRAINED`. 4. `mm drain finish` (removes idle clean worktrees, archives, resets draining, prints a handoff). 5. Chat = paste its output as is.
+
+## Housekeeping
+- `mm prune [--dry-run]` deletes local and remote branches of merged mission PRs.
+- Emulator (`config.emulator`): one machine-wide, owned by `mm`. Nobody else starts or stops one. `WARN N emulators running` → the user picks which to keep.
+- Threads are never deleted by `mm`. Settle them only if the user asks. `mm drain finish` stops the watcher; if you made a check-in scheduled task, delete it.
+
+## Red flags: stop
+- Polling or sleeping for a worker or reviewer.
+- `delegate_task`, a subagent, or any agent that is not a t3code thread `mm` asked for.
+- Changing the printed JSON; swapping provider or model silently.
+- Replacing a stopped thread with a new one instead of continuing it.
+- Two workers on one lane; a next mission before the previous one merged or parked; a dirty worktree reused or deleted.
+- Trusting an agent's own claim of its model or of approval (t3code's thread record and the PR are authoritative).
+- A worker merging without `Approved <sha>` for the current head, running raw `gh pr merge`, pushing with `--no-verify`, or touching another ticket → inspect the lane.
+- Reading or editing `state.json` or reports by hand.
+- Asking push-or-PR per mission.

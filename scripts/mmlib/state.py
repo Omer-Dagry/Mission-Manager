@@ -1,31 +1,25 @@
-"""state.json (schema v2): load/save, lookups, archive rules."""
+"""state.json (schema v3): load/save, lookups, archive rules. Config lives in config.json (config.py);
+load() attaches it as st["config"], save() never writes it into state.json."""
 import copy
 import json
 import re
-from pathlib import Path
 
 from . import clock
+from . import config as C
 from .fsio import dump_json, load_json
 from .out import UsageError, emit
 
-SCHEMA = 2
-MODELS = {"claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"}
+SCHEMA = 3
 STATUSES = {"pending", "running", "merged", "failed", "blocked", "orphaned",
             "waiting_user", "waiting_limit", "partial_retry", "abandoned", "awaiting_tests"}
 # Tests-paused mode (owner switch .missions/tests-paused): PR open, review findings fixed except "tests not run";
 # parked until the owner re-enables tests. No slot, no area hold, branch + PR kept, not done (dependents wait).
 AWAITING_TESTS = "awaiting_tests"
 # Dispatched and not finished: holds a slot (and its worktree). partial_retry = worker stopped early for a
-# non-limit reason (memory kill, env flake): resume the same session with --kind retry.
+# non-limit reason (memory kill, env flake): resume the same worker with --kind retry.
 IN_FLIGHT = {"running", "waiting_user", "waiting_limit", "partial_retry", "orphaned"}
 # Goodnight waits for these; waiting_limit counts as parked.
 DRAIN_BLOCKING = {"running", "orphaned", "waiting_user", "partial_retry"}
-
-DEFAULTS_PATH = Path(__file__).resolve().parent.parent / "defaults.json"
-
-
-def defaults():
-    return load_json(DEFAULTS_PATH)
 
 
 def deep_merge(base, over):
@@ -42,8 +36,12 @@ def load(ctx, any_schema=False):
     if not ctx.state_path.exists():
         raise UsageError("no .missions/state.json (run mm init)")
     st = load_json(ctx.state_path)
-    if not any_schema and st.get("schemaVersion", 1) < SCHEMA:
-        raise UsageError("state.json is schema v1: run mm migrate")
+    if any_schema:
+        return st
+    if st.get("schemaVersion", 1) < SCHEMA:
+        raise UsageError(f"state.json is schema v{st.get('schemaVersion', 1)}: run mm migrate")
+    st["config"] = C.load(ctx)
+    st["config"]["draining"] = bool(st.pop("draining", False))  # run state, kept in state.json
     return st
 
 
@@ -51,18 +49,14 @@ def save(ctx, st):
     if ctx.dry:
         emit("DRY", "save state.json")
         return
-    dump_json(ctx.state_path, st)
+    out = {k: v for k, v in st.items() if k != "config"}
+    if "config" in st:
+        out["draining"] = bool(st["config"].get("draining"))
+    dump_json(ctx.state_path, out)
 
 
 def mission(st, key):
     return next((m for m in st.get("missions", []) if m.get("id") == key), None)
-
-
-# Frontend = touches Flutter code (src/frontend, tests/frontend, tests/integration/frontend, lib/, *.dart).
-# Non-frontend tickets skip the emulator lane (owner waiver); mm test enforces it.
-_FE_AREA = re.compile(r"(?:^|/)(?:frontend|flutter)(?:/|$)|^lib(?:/|$)|\.dart$", re.I)
-_FE_TEXT = re.compile(r"\b(?:flutter|frontend|dart)\b", re.I)
-FRONTEND_WAIVER = ("Emulator integration skipped with the repo owner's explicit permission (non-frontend ticket)")
 
 
 def parse_bool(v):
@@ -79,16 +73,20 @@ def parse_bool(v):
     raise UsageError(f"not a boolean: {v!r} (true | false | auto)")
 
 
-def is_frontend(m):
-    """Explicit m['frontend'] wins; else any area under frontend/flutter/lib (or *.dart) -> True; known areas
-    without one -> False; no areas -> title/goal mention flutter/frontend/dart."""
-    flag = m.get("frontend")
+def needs_emulator(cfg, m):
+    """Does mission m run the emulator stage? Never without config.emulator. Explicit m['emulator'] wins; else any
+    area matches emulator.areaRegex; known areas without a match -> False; no areas -> textRegex on title/goal."""
+    emu = (cfg or {}).get("emulator")
+    if not emu:
+        return False
+    flag = m.get("emulator")
     if isinstance(flag, bool):
         return flag
     areas = [str(a).replace("\\", "/").strip().lstrip("./") for a in m.get("areas") or [] if str(a).strip()]
     if areas:
-        return any(_FE_AREA.search(a) for a in areas)
-    return bool(_FE_TEXT.search(f"{m.get('title') or ''} {m.get('goal') or ''}"))
+        return bool(emu["areaRegex"]) and any(re.search(emu["areaRegex"], a, re.I) for a in areas)
+    text = f"{m.get('title') or ''} {m.get('goal') or ''}"
+    return bool(emu["textRegex"]) and bool(re.search(emu["textRegex"], text, re.I))
 
 
 PAUSED_NOTE = "Tests not run: paused by the repo owner; the full test run is deferred."
@@ -99,21 +97,22 @@ def tests_paused(ctx):
     return ctx.p("tests-paused").exists()
 
 
-def paused_rules(key):
+def paused_rules(cfg, key):
     """Rules block for workers while tests are paused (dispatch template, resume prompts, mm test SKIP)."""
+    hint = (cfg or {}).get("compileCheckHint")
+    allowed = f"a compile-only check ({hint})" if hint else "a compile-only check"
     return (
         f"TESTS PAUSED by the repo owner (full test run deferred to another day). These rules override the test and "
         f"merge steps while it lasts:\n"
-        f"- Implement. Run NO tests of any kind: no MM test gate, dotnet test, flutter test, npm test, "
-        f"run_all_tests, docker compose, emulator (MM test only prints SKIP). Allowed: a compile-only check "
-        f"(dotnet build or flutter analyze), one at a time.\n"
+        f"- Implement. Run NO tests of any kind and start no test services (MM test only prints SKIP). Allowed: "
+        f"{allowed}, one at a time.\n"
         f"- MM commit, then MM rebase {key} (skips analyze/tests), then MM pr {key} (--tests optional; it adds "
         f"\"{PAUSED_NOTE}\" to the body and the tests comment). Never claim tests passed. (Push delivery: no PR; "
         f"`git push -u origin <your branch>`, then report awaiting_tests.)\n"
-        f"- One review: MM pr triggers it. Review loop as usual for every finding EXCEPT ones only about tests not "
-        f"run / missing verification evidence: reply those `MM review reply {key} <thread> --declined \"deferred by "
-        f"owner\"` (no fix). Fix the rest, commit, push, reply --fixed, re-trigger. Same maxRounds; when the only "
-        f"open findings left are about tests, the loop is done (also past maxRounds).\n"
+        f"- One review: MM pr prints the request. Review loop as usual for every finding EXCEPT ones only about tests "
+        f"not run / missing verification evidence: reply those `MM review reply {key} <thread> --declined \"deferred "
+        f"by owner\"` (no fix). Fix the rest, commit, push, reply --fixed, request review again. Same maxRounds; when "
+        f"the only open findings left are about tests, the loop is done (also past maxRounds).\n"
         f"- Then `MM report {key} --status awaiting_tests --summary \"<one line>\" --areas \"<dirs>\" --notes "
         f"\"<fixed vs deferred>\"` and stop. Never merge (MM review merge / MM push refuse while paused). Never "
         f"report needs_decision only because tests are paused.")
