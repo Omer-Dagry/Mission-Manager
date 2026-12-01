@@ -36,6 +36,7 @@ def isolation(**over):
 
 def emulator_cfg(**over):
     out = {"avd": "Test_Phone", "serial": "emulator-5554", "androidSdk": "X:\\sdk", "headless": False,
+           "memoryMb": None, "noSnapshot": False, "gpu": None, "logOutput": True,
            "bootMaxMin": 4, "idleCloseMin": 5, "timeoutMin": 40, "match": "run_all_tests",
            "unlessArgs": ["-SkipUiTests", "-ServicesOnly"], "skipArg": "-SkipUiTests",
            "waiver": "Emulator stage skipped with the owner's permission",

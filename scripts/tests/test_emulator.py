@@ -2,7 +2,7 @@
 from unittest import mock
 
 from helpers import NOW, MMTest, base_config, emulator_cfg, lane, mission, state
-from mmlib import clock, dispatch, emulator, procs, run, worker
+from mmlib import clock, config, dispatch, emulator, procs, run, worker
 from mmlib import state as S
 from mmlib.emulator import emulator_processes as REAL_PROCS  # bound before helpers patch the module attribute
 from mmlib.run import Result
@@ -225,6 +225,37 @@ class Ensure(EmulatorTest):
         self.assertIn("BOOT started Test_Phone (pid 4242)", out)
         self.assertIn("OK emulator emulator-5554 (booted)", out)
         self.assertEqual(emulator.boot_args(base_config(emulator=emulator_cfg(headless=True)))[-1], "-no-window")
+
+    def boot(self, **emu):
+        st = self.state()
+        st["config"]["emulator"] = emulator_cfg(**emu)
+        self.write_state(st)
+        self.fake.on([ADB, "devices"], Result(0, ""), Result(0, ""), Result(0, "emulator-5554\tdevice\n"))
+        emulator.spawn_detached.side_effect = None
+        emulator.spawn_detached.return_value = 7
+        code, out = self.mm("emulator", "ensure")
+        self.assertEqual(code, 0, out)
+        return emulator.spawn_detached.call_args[0]
+
+    def test_memory_saving_flags_and_discarded_output(self):
+        args, log = self.boot(memoryMb=2048, noSnapshot=True, gpu="swiftshader_indirect", headless=True,
+                              logOutput=False)
+        self.assertEqual(args[1:], ["-avd", "Test_Phone", "-no-snapshot", "-no-audio", "-memory", "2048",
+                                    "-gpu", "swiftshader_indirect", "-no-window"])
+        self.assertIsNone(log)  # spawn_detached(None) = null device for stdout and stderr
+
+    def test_log_kept_when_log_output_is_on(self):
+        args, log = self.boot(logOutput=True)
+        self.assertIn("-no-snapshot-save", args)
+        self.assertNotIn("-memory", args)
+        self.assertNotIn("-gpu", args)
+        self.assertTrue(log.name.startswith("emulator-"))
+
+    def test_launch_flag_types_are_checked(self):
+        bad = emulator_cfg(memoryMb="2048", noSnapshot="yes", gpu="", logOutput=1)
+        errs = " | ".join(config.validate(base_config(emulator=bad)))
+        for key in ("memoryMb", "noSnapshot", "gpu", "logOutput"):
+            self.assertIn(f"emulator.{key} must be", errs)
 
     def test_boot_timeout_is_an_error_and_kills_nothing(self):
         self.fake.on([ADB, "devices"], Result(0, ""))

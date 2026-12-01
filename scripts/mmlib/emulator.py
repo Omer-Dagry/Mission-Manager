@@ -44,7 +44,14 @@ def emulator_exe(cfg):
 
 
 def boot_args(cfg):
-    args = [emulator_exe(cfg), "-avd", conf(cfg, "avd"), "-no-snapshot-save", "-no-audio"]
+    """Launch flags from config.emulator; the memory-saving ones are opt-in."""
+    # -no-snapshot: no Quick Boot load or save (nothing maps the RAM snapshot); -no-snapshot-save only skips saving.
+    args = [emulator_exe(cfg), "-avd", conf(cfg, "avd"),
+            "-no-snapshot" if conf(cfg, "noSnapshot") else "-no-snapshot-save", "-no-audio"]
+    if conf(cfg, "memoryMb"):
+        args += ["-memory", str(conf(cfg, "memoryMb"))]  # guest RAM; overrides the AVD's config.ini
+    if conf(cfg, "gpu"):
+        args += ["-gpu", conf(cfg, "gpu")]
     return args + (["-no-window"] if conf(cfg, "headless") else [])
 
 
@@ -154,8 +161,9 @@ def _wait(cfg, on_tick, prefer):
         for serial in sorted(online_devices(cfg), key=lambda s: s != prefer):
             if booted(cfg, serial):
                 return serial
-    raise MMError(f"emulator not booted after {max_min:g}m (emulatorBootMaxMin; left running, nothing killed) "
-                  f"→ retry `mm emulator ensure`; still failing → report it, do not boot one yourself")
+    quiet = "" if conf(cfg, "logOutput") else " (no boot log: emulator.logOutput is false; true captures one)"
+    raise MMError(f"emulator not booted after {max_min:g}m (emulator.bootMaxMin; left running, nothing killed) "
+                  f"→ retry `mm emulator ensure`; still failing → report it, do not boot one yourself{quiet}")
 
 
 def ensure(cfg, on_tick=None, log_path=None):
@@ -182,7 +190,8 @@ def ensure(cfg, on_tick=None, log_path=None):
                      f"(max {conf(cfg, 'bootMaxMin')}m)")
         return _wait(cfg, on_tick, want), "waited"
     args = boot_args(cfg)
-    pid = spawn_detached(args, log_path)
+    # logOutput false: stdout + stderr go to the null device, so nothing collects the emulator's output.
+    pid = spawn_detached(args, log_path if conf(cfg, "logOutput") else None)
     emit("BOOT", f"started {avd} (pid {pid}): {' '.join(args[1:])}; waiting for boot "
                  f"(max {conf(cfg, 'bootMaxMin')}m)")
     return _wait(cfg, on_tick, want), "booted"

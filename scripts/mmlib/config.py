@@ -10,8 +10,9 @@ VERSION = 1
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "config.template.json"
 RESOLVERS = ("flutter-l10n",)
 ISOLATION_KEYS = ("match", "args", "project", "ports", "portStep", "env", "sweepDir")
-EMULATOR_KEYS = ("avd", "serial", "androidSdk", "headless", "bootMaxMin", "idleCloseMin", "timeoutMin",
-                 "match", "unlessArgs", "skipArg", "waiver", "areaRegex", "textRegex")
+EMULATOR_KEYS = ("avd", "serial", "androidSdk", "headless", "memoryMb", "noSnapshot", "gpu", "logOutput",
+                 "bootMaxMin", "idleCloseMin", "timeoutMin", "match", "unlessArgs", "skipArg", "waiver", "areaRegex",
+                 "textRegex")
 JIRA_KEYS = ("siteUrl", "jql", "label", "doneOnMerge", "statuses")
 
 
@@ -133,7 +134,14 @@ def validate(cfg, repo=None):
         if cfg["jira"]["doneOnMerge"] not in ("worker", "manager", "automation"):
             errs.append("jira.doneOnMerge must be worker | manager | automation")
     _section(errs, "testIsolation", cfg["testIsolation"], ISOLATION_KEYS)
-    _section(errs, "emulator", cfg["emulator"], EMULATOR_KEYS)
+    if _section(errs, "emulator", cfg["emulator"], EMULATOR_KEYS):
+        emu = cfg["emulator"]
+        if emu["memoryMb"] is not None and not whole(emu["memoryMb"]):
+            errs.append("emulator.memoryMb must be null (use the AVD's own) or a whole number of MB")
+        if emu["gpu"] is not None and not (isinstance(emu["gpu"], str) and emu["gpu"]):
+            errs.append("emulator.gpu must be null (use the AVD's own) or a -gpu mode name")
+        errs += [f"emulator.{k} must be true or false" for k in ("headless", "noSnapshot", "logOutput")
+                 if not isinstance(emu[k], bool)]
     if cfg["conflictResolver"] is not None and cfg["conflictResolver"] not in RESOLVERS:
         errs.append(f"conflictResolver must be null or one of {', '.join(RESOLVERS)}")
     if repo is not None:

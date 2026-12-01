@@ -48,13 +48,24 @@ A flag already in the command is not added again. `ports` are the base ports the
 ```json
 "emulator": {
   "avd": "<AVD name>", "serial": "emulator-5554", "androidSdk": "<SDK folder>",
-  "headless": false, "bootMaxMin": 4, "idleCloseMin": 5, "timeoutMin": 40,
+  "headless": false, "memoryMb": null, "noSnapshot": false, "gpu": null, "logOutput": true,
+  "bootMaxMin": 4, "idleCloseMin": 5, "timeoutMin": 40,
   "match": "<substring of commands that may use it>", "unlessArgs": ["<flags meaning it is not used>"],
   "skipArg": "<flag added when the mission does not need it>",
   "waiver": "<sentence the PR must then contain>",
   "areaRegex": "<areas that need it>", "textRegex": "<ticket text that needs it, when areas are unknown>"
 }
 ```
+Launch flags: `mm` always boots with `-avd <avd> -no-audio`, plus these:
+
+| Key | Effect | To save host RAM |
+|---|---|---|
+| `memoryMb` | `-memory <n>`: guest RAM, overriding the AVD's `config.ini` (`null` = leave it) | `2048`; `3072` if the system UI or tests get flaky |
+| `noSnapshot` | `true` → `-no-snapshot` (no Quick Boot load or save, so every boot is a cold boot; allow for it in `bootMaxMin`); `false` → `-no-snapshot-save` | `true` |
+| `gpu` | `-gpu <mode>` (`null` = the AVD's own); see `emulator -help-gpu`. A software renderer trades CPU time for host GPU buffers | `swiftshader_indirect` or `swiftshader` |
+| `headless` | `true` → `-no-window`, for automated runs that need no screen | `true` |
+| `logOutput` | `false` → the emulator's stdout and stderr go to the null device; `true` → to `logs/emulator-<stamp>.log`. Turn on to diagnose a failed boot | `false` |
+
 A mission needs the emulator when `areaRegex` matches an area (`textRegex` on title and goal if it has no areas). Override: `mm set <KEY> emulator=true|false|auto`.
 
 ## State: `.missions/state.json` (schema 3)
