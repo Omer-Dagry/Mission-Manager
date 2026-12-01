@@ -17,7 +17,8 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `models.tiers.<name>` | `{provider, model, options}` for each worker tier; values from `orchestrator_capabilities` (`provider` = `providerInstanceId`) |
 | `models.default`, `models.tierGuide` | tier used when unspecified; one line per tier on what it is for |
 | `models.intake` | agent that checks the draft plan |
-| `review.instructions` | repo file with review rules, or `null` for the built-in criteria |
+| `review.instructions` | repo file with review rules that add to the built-in criteria (and win where they differ), or `null` |
+| `review.skills` | `{always, auto}`. `always` = SKILL.md files every reviewer reads and applies (`~` expands; relative = from the repo; the file must exist). Name files, not skill names, so any provider can follow them. `auto: true` = the reviewer also loads every skill of its own session that fits the changed files (infrastructure, cloud, database, security, framework). It can only load what is installed. Skills that want sub-agents run as separate passes in the one reviewer thread; the verdict protocol overrides a skill's report format; each review names the skills it used |
 | `review.levels.<name>`, `review.default`, `review.levelGuide` | reviewer agents, the default, and how a worker chooses |
 | `review.isolation` | `worktree` = the reviewer thread gets its own t3code worktree; `shared` = it runs in the project root and reviews from the diff |
 | `review.maxRounds`, `review.selfTag` | rounds before escalating; prefix on every worker comment |

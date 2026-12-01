@@ -1,5 +1,6 @@
 """<repo>/.missions/config.json: everything repo-specific. No hidden defaults: every key must be present
 (null = feature off). `mm config-init` writes the template; `mm config-check` validates."""
+import os
 from pathlib import Path
 
 from . import run
@@ -54,6 +55,22 @@ def _selected(errs, where, t, providers):
     if providers and provider and provider not in providers:
         errs.append(f"{where}: provider {provider} is not in providers ({', '.join(providers)}) → remap it to a "
                     f"selected provider, or ask the user to add {provider}")
+
+
+def skill_path(repo, entry):
+    """A review.skills.always entry: `~` and absolute paths as they are, anything else relative to the repo."""
+    p = Path(os.path.expanduser(entry))
+    return p if p.is_absolute() else Path(repo) / p
+
+
+def _skills(errs, value, repo):
+    if not (isinstance(value, dict) and isinstance(value.get("auto"), bool) and isinstance(value.get("always"), list)
+            and all(isinstance(s, str) and s for s in value["always"])):
+        errs.append('review.skills must be {"always": [skill file paths], "auto": true | false}')
+        return
+    if repo is not None:
+        errs.extend(f"review.skills.always: no such file: {s}" for s in value["always"]
+                    if not skill_path(repo, s).is_file())
 
 
 def require_selected(cfg, where, spec):
@@ -126,6 +143,7 @@ def validate(cfg, repo=None):
             errs.append("review.selfTag is empty")
         if review.get("isolation") not in ("worktree", "shared"):
             errs.append("review.isolation must be worktree | shared")
+        _skills(errs, review.get("skills"), repo)
         rules = review.get("instructions")
         if rules and repo is not None and not (Path(repo) / rules).is_file():
             errs.append(f"review.instructions: no such file in repo: {rules}")

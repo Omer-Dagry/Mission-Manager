@@ -441,6 +441,39 @@ class Request(WorkerTest):
     def head(self):
         self.fake.on(["git", "rev-parse", "HEAD"], Result(0, HEAD + "\n"))
 
+    def review_prompt(self, **review):
+        st = self.state()
+        st["config"]["review"].update(review)
+        self.write_state(st)
+        self.head()
+        code, out = self.mm("review", "request", "A-1", "14")
+        self.assertEqual(code, 0, out)
+        return self.p("prompts", "A-1.review-1.txt").read_text(encoding="utf-8")
+
+    def test_reviewer_reads_the_configured_skills_and_picks_more_for_the_change(self):
+        (self.repo / "skills").mkdir()
+        (self.repo / "skills" / "SKILL.md").write_text("review like this", encoding="utf-8")
+        prompt = self.review_prompt(skills={"always": ["skills/SKILL.md"], "auto": True})
+        self.assertIn(f"- {str(self.repo.resolve()).replace(chr(92), '/')}/skills/SKILL.md", prompt)
+        self.assertIn("gh pr diff 14 --name-only", prompt)
+        self.assertIn("Skills used:", prompt)
+        self.assertIn(f"git diff origin/staging...{HEAD}", prompt)  # the skill's fixed point, given up front
+        self.assertIn("never start sub-agents", prompt)  # even when a skill says to
+        self.assertIn("correctness bugs; security", prompt)  # kept: a skill may not look for these
+        self.assertNotIn("{{", prompt)
+
+    def test_no_skill_sections_when_none_are_configured(self):
+        prompt = self.review_prompt(skills={"always": [], "auto": False})
+        self.assertNotIn("Review skills", prompt)
+        self.assertNotIn("--name-only", prompt)
+        self.assertNotIn("Skills used:", prompt)
+
+    def test_reviewer_never_switches_the_branch_of_its_folder(self):
+        """mm finds the reviewer worktree to remove by that branch."""
+        prompt = self.review_prompt()
+        self.assertNotIn("gh pr checkout", prompt.replace("never run gh pr checkout", ""))
+        self.assertIn("never switch the branch", prompt)
+
     def test_later_round_messages_the_same_reviewer_thread(self):
         self.head()
         self.mm("review", "request", "A-1", "14")

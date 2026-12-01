@@ -407,6 +407,17 @@ class ConfigCommands(MMTest):
         self.assertIn("no such file in repo: NOPE.md", out)
         self.assertIn("conflictResolver must be null", out)
 
+    def test_review_skills_must_be_complete_and_exist(self):
+        for bad, want in (({"always": []}, "review.skills must be"), ([], "review.skills must be"),
+                          ({"always": "x", "auto": True}, "review.skills must be"),
+                          ({"always": ["no/SKILL.md"], "auto": True}, "review.skills.always: no such file: no/SKILL.md")):
+            self.write_config(base_config(review={"skills": bad}))
+            self.assertIn(want, self.mm("config-check")[1], bad)
+        skill = self.tmp / "SKILL.md"  # outside the repo: a skill installed for the user, given by full path
+        skill.write_text("x", encoding="utf-8")
+        self.write_config(base_config(review={"skills": {"always": [str(skill)], "auto": False}}))
+        self.assertEqual(self.mm("config-check")[0], 0)
+
 
 class Providers(MMTest):
     def test_change_needs_every_entry_remapped_in_one_call(self):

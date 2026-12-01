@@ -863,14 +863,19 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
         return False
     number = rv.get("requests", 0) + 1
     rules = review.get("instructions")
+    skills = review["skills"]
+    listed = "\n".join(f"- {fwd(C.skill_path(ctx.repo, s).resolve())}" for s in skills["always"])
     text = render(read_text(REVIEWER_TEMPLATE),
                   {"pr": int(pr), "url": rv.get("url") or f"#{int(pr)}", "key": key, "title": m.get("title", ""),
                    "round": number, "sha": sha, "goal": m.get("goal") or "(see ticket)",
-                   "rules": fwd(ctx.repo / rules) if rules else "", "selfTag": review["selfTag"],
+                   "rules": fwd(ctx.repo / rules) if rules else "", "selfTag": review["selfTag"], "skills": listed,
+                   "base": m.get("base") or st["config"]["baseBranch"],
                    "notify": threads.notify_call(f"{key}-review-{number}", me,
                                                  f"Reviewer finished round {number} of PR #{int(pr)}. Run: MM review "
                                                  f"check {key} and continue your review loop.")},
-                  st["config"]["delivery"], {"rules": bool(rules), "norules": not rules})
+                  st["config"]["delivery"], {"rules": bool(rules), "fixedskills": bool(listed),
+                                             "autoskills": skills["auto"],
+                                             "anyskills": bool(listed) or skills["auto"]})
     path = ctx.p("prompts", f"{key}.review-{number}.txt")
     ctx.act(f"write prompts/{path.name}", write_atomic, path, text)
     old = rv.get("reviewer") or {}
