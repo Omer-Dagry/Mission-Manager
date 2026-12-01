@@ -148,6 +148,45 @@ def remove_worktree(ctx, ln):
     return True
 
 
+def remove_reviewer_worktrees(ctx, keys):
+    """Remove the worktrees and branches t3code made for the reviewers of finished missions, found by the branch
+    name mm asked for. Never forced: uncommitted files or commits found on no remote keep both. Returns how many
+    went."""
+    if not keys:
+        return 0
+    listed = git(ctx, "worktree", "list", "--porcelain")
+    if not listed.ok:
+        return 0
+    ours = re.compile(r"mm/review-(?:%s)-\d+-\d{8}t\d{6}z" % "|".join(re.escape(k.lower()) for k in keys))
+    removed, path = 0, None
+    for line in listed.out.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+            continue
+        branch = line.removeprefix("branch refs/heads/")
+        if branch == line or not path or not ours.fullmatch(branch):
+            continue
+        if Path(path).exists():
+            dirty = dirty_lines(ctx, fwd(path))
+            if dirty is None or dirty:
+                emit("TODO", f"ask user: reviewer worktree {path} has uncommitted files, kept: "
+                             f"{short(' | '.join((dirty or ['status unreadable'])[:6]), 200)}")
+                continue
+        unsaved = git(ctx, "log", "--oneline", branch, "--not", "--remotes")
+        if not unsaved.ok or unsaved.out.strip():
+            emit("TODO", f"ask user: reviewer branch {branch} has commits on no remote, kept with {path}")
+            continue
+        r = ctx.act(f"git worktree remove {path}", git, ctx, "worktree", "remove", path)
+        if r is not None and not r.ok and not sweep_leftovers(ctx, {"id": Path(path).name}, path):
+            emit("WARN", f"reviewer worktree {path} not removed (mm scrub retries): {short(r.err, 160)}")
+            continue
+        r = ctx.act(f"git branch -D {branch}", git, ctx, "branch", "-D", branch)  # nothing on it is only local
+        if r is not None and not r.ok:
+            emit("WARN", f"reviewer branch {branch} not deleted: {short(r.err, 160)}")
+        removed += 1
+    return removed
+
+
 def refresh_blocked(st):
     """blocked → pending once every blocker is done."""
     done = S.done_keys(st)
@@ -518,6 +557,8 @@ def ingest_merged(ctx, st, m, f):
         else:
             line += close_lane(ctx, st, ln)
     line += delete_local_branch(ctx, st, ln, m)
+    if remove_reviewer_worktrees(ctx, [key]):
+        line += "; reviewer worktree removed"
     emit("REPORT", line)
     if freed:
         sub(f"unblocked: {','.join(freed)}")
@@ -760,6 +801,8 @@ def scrub(ctx, st):
             gone.append(m)
     for m in gone:
         S.remove_mission(st, m["id"])
+    if remove_reviewer_worktrees(ctx, sorted(S.done_keys(st))):  # retry: one held open or kept earlier
+        emit("OK", "removed leftover reviewer worktrees")
     wts = worktree_paths(ctx)
     lanes_gone = []
     for ln in list(st.get("lanes", [])):

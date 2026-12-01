@@ -2,6 +2,7 @@
 import json
 import os
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from helpers import MERGED_REPORT, MMTest, base_config, lane, mission, state
@@ -459,6 +460,68 @@ class Rebase(WorkerTest):
         code, out = self.mm("rebase", "A-1")
         self.assertEqual(code, 1)
         self.assertIn("NEW failures: t2", out)
+
+
+class ReviewerCleanup(MMTest):
+    """A reviewer's own worktree and branch are removed once its mission merged, unless something in it would be lost."""
+
+    BRANCH = "mm/review-a-1-1-20261201t175938z"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.tmp / "t3-trees" / "review"
+        self.folder.mkdir(parents=True)
+        self.write_state(state([mission("A-1", "L1", "running"), mission("A-10", "L2", "running")],
+                               [lane("L1", ["A-1"], "A-1"), lane("L2", ["A-10"], "A-10")]))
+        self.report("A-1", MERGED_REPORT.format(pr=3, key="A-1", areas="x"))
+        self.trees((self.folder, self.BRANCH))
+
+    def trees(self, *rows):
+        text = f"worktree {self.repo}\nHEAD 1\nbranch refs/heads/main\n\n" + "".join(
+            f"worktree {path}\nHEAD 2\nbranch refs/heads/{branch}\n\n" for path, branch in rows)
+        self.fake.on(["git", "worktree", "list"], Result(0, text))
+
+    def removed(self):
+        return [c[-1] for c in self.fake.called("git", "worktree", "remove")]
+
+    def deleted(self):
+        return [c[-1] for c in self.fake.called("git", "branch", "-D")]
+
+    def test_clean_reviewer_worktree_and_branch_are_removed(self):
+        code, out = self.mm("ingest")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([Path(p) for p in self.removed()], [self.folder])
+        self.assertIn(self.BRANCH, self.deleted())
+        self.assertIn("reviewer worktree removed", out)
+        self.assertNotIn("--force", sum(self.fake.calls, []))
+
+    def test_dirty_reviewer_worktree_is_kept(self):
+        self.fake.on(["git", "-C", str(self.folder).replace("\\", "/"), "status"], Result(0, "?? notes.md\n"))
+        out = self.mm("ingest")[1]
+        self.assertEqual(self.removed(), [])
+        self.assertNotIn(self.BRANCH, self.deleted())
+        self.assertIn("notes.md", out)
+
+    def test_branch_with_commits_found_nowhere_else_is_kept(self):
+        self.fake.on(["git", "log", "--oneline", self.BRANCH], Result(0, "abc1 local work\n"))
+        out = self.mm("ingest")[1]
+        self.assertEqual(self.removed(), [])
+        self.assertNotIn(self.BRANCH, self.deleted())
+        self.assertIn("commits on no remote", out)
+
+    def test_other_missions_and_other_branches_are_left_alone(self):
+        self.trees((self.folder, "mm/review-a-10-1-20261201t175938z"), (self.tmp / "mine", "mm/review-a-1-notes"))
+        (self.tmp / "mine").mkdir()
+        self.mm("ingest")
+        self.assertEqual(self.removed(), [])
+
+    def test_scrub_retries_for_merged_missions(self):
+        self.trees()
+        self.mm("ingest")
+        self.trees((self.folder, self.BRANCH))
+        code, out = self.mm("scrub")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([Path(p) for p in self.removed()], [self.folder])
 
 
 class ReplyBatchAndMerge(WorkerTest):

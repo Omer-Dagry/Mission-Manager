@@ -99,7 +99,7 @@ Lane **dispatchable** when its current mission is merged (or none), the next one
 Several `READY` lanes → dispatch each, make every call, record each, then end your turn.
 
 ## Phase 2: Results (`mm done` / `mm tick`)
-- `merged` → mission archived, dependents unblocked, overlap rechecked (`HELD by …`), empty lane → worktree removed (dirty → kept + `TODO ask`), local branch deleted. Sibling PRs that now conflict are handled by their own workers at their next check or merge.
+- `merged` → mission archived, dependents unblocked, overlap rechecked (`HELD by …`), empty lane → worktree removed (dirty → kept + `TODO ask`), local branch deleted, reviewer worktrees and `mm/review-…` branches removed (uncommitted files or unpushed commits → kept + `TODO ask`; `mm scrub` retries). Sibling PRs that now conflict are handled by their own workers at their next check or merge.
 - `failed` → Failures. Dependents `blocked`.
 - `needs_decision` → ask the user (`ASK:` has decision, options, worker's pick), then `mm resume <KEY> --kind decision --answer "<a>"`. Scope change → `mm set <KEY> goal="…"`; change the ticket only if the user says.
 - `partial` with usage-limit evidence → `waiting_limit`. `partial` without it, or a thread that failed with no report → `partial_retry` (keeps its slot): `mm resume <KEY> --kind retry`, no user question.
