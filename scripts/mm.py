@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from mmlib import clock, delivery, dispatch, intake, jira, l10n, manager, paths, prune, tick, worker  # noqa: E402
+from mmlib import clock, delivery, dispatch, intake, jira, l10n, manager, paths, prune, tick, watch, worker  # noqa: E402
 from mmlib.fsio import write_atomic  # noqa: E402
 from mmlib.out import MMError, emit, setup_utf8  # noqa: E402
 
@@ -169,6 +169,13 @@ def build_parser():
                    help="reap: internal idle-close watcher for an mm-booted emulator (started by ensure)")
     c.add_argument("--key", help="mission key (lock holder name; default: manager)")
     c.set_defaults(fn=worker.cmd_emulator)
+
+    c = sp.add_parser("watch", parents=[common],
+                      help="the check-in without a model: watches the threads while missions run")
+    c.add_argument("action", choices=["start", "stop", "status", "run"],
+                   help="start / stop / status; run: the watcher process itself (started by start)")
+    c.add_argument("--token", help="run: which watcher this is")
+    c.set_defaults(fn=watch.cmd_watch)
 
     rv = sp.add_parser("review", parents=[common], help="PR review loop (worker)")
     rsp = rv.add_subparsers(dest="rcmd", required=True)

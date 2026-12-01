@@ -8,7 +8,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `version` | `1` |
 | `baseBranch`, `delivery` | branch missions start from and merge into; `pr` or `push` |
 | `maxSessions`, `maxTests` | parallel workers; simultaneous `mm test` runs (`null` = unlimited) |
-| `checkInMinutes` | how often a scheduled task wakes the manager to find stopped threads (`null` = no check-in) |
+| `checkInMinutes` | how often `mm watch` looks for stopped threads (no model runs, so a short interval costs nothing); `null` = no watcher and no check-in |
 | `ignoreOverlap` | `true` = run lanes with overlapping areas anyway (expect conflicts) |
 | `worktreeRoot` | folder for lane worktrees (relative = from the repo root) |
 | `envFiles` | untracked files copied into each new worktree (never read) |
@@ -111,6 +111,7 @@ Global: `--dry-run`, `--repo <path>`. Exit `0` ok, `1` handled failure, `2` bad 
 | Init / append | `mm init --plan f` · `mm add --plan f` |
 | Managing thread | `mm manager [--thread id]` |
 | A worker reported, or its thread failed | `mm done KEY [--error "…"]` |
+| Watcher | `mm watch start\|stop\|status` (`mm` starts it itself; `run` is the process) |
 | Find stopped threads | `mm sync` (looks statuses up and continues what it can) → `mm sync threadId=status …` only for `CHECK` lines |
 | One full pass | `mm tick [--no-dispatch]` |
 | Overview | `mm status` |
@@ -152,11 +153,14 @@ Required by `mm push`, `mm review merge` (the PR head, pinned with `--match-head
 ## Threads
 Every worker, reviewer and intake reviewer is a top-level t3code thread (`t3_thread_launch`), never a delegated subagent. Workers bind to their lane worktree (`existing_worktree`). A top-level thread wakes nobody when it ends, so:
 - workers and the intake reviewer message the manager thread; reviewers message their worker thread;
-- the scheduled check-in runs `mm sync`, which looks the statuses up (or takes `threadId=status` pairs) and finds stopped ones. Active: `preparing queued starting running waiting`. Stopped: `idle completed interrupted failed cancelled rolled_back`. A worker is fine while its reviewer is active. After 3 stops in a row it asks the user.
+- `mm watch` (or a manual `mm sync`, which also takes `threadId=status` pairs) finds stopped ones. Active: `preparing queued starting running waiting`; a thread with background work counts as `waiting`. Stopped: `idle completed interrupted failed cancelled rolled_back`. A worker is fine while its reviewer is active. After 3 stops in a row it asks the user.
 A stopped thread is continued with a message (`mm resume`, or `mm sync` itself) and keeps its context.
 
 ### t3code CLI
 `mm` runs `t3 thread send`, `t3 thread show` and, for `review.isolation: "worktree"`, `t3 thread start --worktree origin/<base> --branch mm/review-…` (after `git fetch`). The CLI signs in to the running t3code server; no model is involved. Message text goes on stdin, and any other argument containing shell characters is refused (on Windows the CLI is a batch file). It cannot start a thread in an existing folder, so the other launches stay `LAUNCH` lines. Failure → `WARN` plus the `LAUNCH`/`SEND` line. A timeout may mean it worked: a send says to read the thread first, and a reviewer launch asks to look for the thread by title instead of printing a second launch. `--dry-run` never calls it.
+
+### Watcher
+One detached Python process per repo (hidden console on Windows; record `.missions/watch.json`, log `.missions/logs/watch.log`). Each look: nothing live (no mission `running` or `waiting_limit`, no pending report) → it exits. Otherwise it reads the statuses through the t3 CLI and judges them like `mm sync`. A finding counts only if still there on the next look, 90s later at most. A stopped reviewer, or a worker its reviewer did not wake, gets a message directly; anything else is one message to the manager thread, held back while that thread is busy. Each finding is told once, repeated hourly, 3 times at most (a thread that ran again is a new finding). Unreadable statuses and failed sends are tried again on later looks. It loses nothing when killed: `dispatch`, `resume`, `tick`, `done` and `sync` start a new one when the old one is dead. It runs the skill code it started with, so stop it after updating the skill.
 
 ## Review verdict
 All of: a PR comment or `COMMENTED` review body newer than the review request, not starting with `selfTag`, whose first line is exactly `Approved <sha>` (case-sensitive, 7+ hex) matching the current head; zero unresolved threads; checks green or none. A changed head voids an approval.

@@ -5,7 +5,7 @@ Each step prints its usual tagged lines; a dispatch failure is reported and the 
 """
 from argparse import Namespace
 
-from . import dispatch, manager
+from . import dispatch, manager, watch
 from . import state as S
 from .out import MMError, emit
 
@@ -27,4 +27,5 @@ def cmd_tick(ctx, args):
         except MMError as e:
             emit("ERR", f"dispatch {key}: {e}")
             code = 1
+    watch.ensure(ctx)
     return code

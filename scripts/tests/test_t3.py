@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import MMTest, lane, mission, state
-from mmlib import run, t3
+from mmlib import emulator, run, t3
 from mmlib.run import Result
 
 HEAD = "3fa9c21d00aa"
@@ -24,6 +24,9 @@ class CliTest(MMTest):
     def setUp(self):
         super().setUp()
         self.use_cli()
+        spawn = mock.patch.object(emulator, "spawn_detached", return_value=4242)  # mm watch: never a real process
+        self.spawn = spawn.start()
+        self.addCleanup(spawn.stop)
         self.write_state(state([mission("A-1", "L1", "running", branch="feat/A-1")],
                                [lane("L1", ["A-1"], "A-1", thread="worker-1")], maxTests=1, minFreeRamGb=0))
         self.fake.on(["git", "rev-parse", "HEAD"], Result(0, HEAD + "\n"))

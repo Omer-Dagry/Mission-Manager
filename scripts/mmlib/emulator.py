@@ -128,12 +128,15 @@ def emulator_processes(table=None):
     return out
 
 
-def spawn_detached(args, log_path=None):
-    """Start args outside mm's process tree / kill-on-close job (the emulator must outlive mm). Returns the pid."""
+def spawn_detached(args, log_path=None, hidden_console=False):
+    """Start args outside mm's process tree / kill-on-close job (the child must outlive mm). Returns the pid.
+    `hidden_console` (Windows): give it an invisible console instead of none, so that console programs it runs do
+    not each open a window."""
     out = open(log_path, "ab") if log_path else subprocess.DEVNULL
     try:
         if os.name == "nt":
-            base = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            console = subprocess.CREATE_NO_WINDOW if hidden_console else subprocess.DETACHED_PROCESS
+            base = console | subprocess.CREATE_NEW_PROCESS_GROUP
             for flags in (base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base):  # breakaway is refused in some jobs
                 try:
                     return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,

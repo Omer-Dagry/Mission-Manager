@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import config as C
-from . import clock, heartbeat, hooks, jira, schedule, threads
+from . import clock, heartbeat, hooks, jira, schedule, threads, watch
 from . import state as S
 from .fsio import read_text, write_atomic
 from .manager import NO_WORKER, dirty_lines, fwd, git, record_resume, state_lock
@@ -199,14 +199,6 @@ def emit_send(ctx, key, thread, text):
         emit("TODO", f"call t3_thread_send with exactly that JSON (send failed: mm record {key} --failed \"<error>\")")
 
 
-def check_in_todo(cfg):
-    minutes = cfg.get("checkInMinutes")
-    if minutes:
-        emit("TODO", f"keep ONE check-in scheduled for this run (list_scheduled_tasks first): schedule_task, interval "
-                     f"{minutes * 60000} ms, bindToCurrentThread true, title \"mm check-in\", prompt "
-                     f"\"mm check-in: run mm sync and follow its output.\"")
-
-
 # ---------- next ----------
 
 def mission_and_lane(st, key):
@@ -345,7 +337,7 @@ def cmd_dispatch(ctx, args):
         emit("WARN", f"{e} (worker's mm jira start retries)")
     emit("OK", f"{key} → {ln['id']} tier={m['tier']} branch={m['branch']} worktree={wt}")
     emit_launch(key, request)
-    check_in_todo(cfg)
+    watch.ensure(ctx)
     return 0
 
 
@@ -445,4 +437,5 @@ def cmd_resume(ctx, args):
         emit_launch(key, request)
     else:
         emit_send(ctx, key, thread, text)
+    watch.ensure(ctx)
     return 0

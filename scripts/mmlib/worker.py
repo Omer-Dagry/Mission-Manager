@@ -1409,7 +1409,7 @@ def tell_manager(ctx, key, status):
     try:
         manager = threads.manager_id(ctx)
     except UsageError as e:
-        emit("WARN", f"{e}; the manager's next check-in will find your report → stop now")
+        emit("WARN", f"{e}; mm watch or the next mm sync will find your report → stop now")
         return
     if threads.deliver(ctx, "MANAGER", manager, f"Worker {key} wrote its report ({status}). Run: mm done {key}",
                        tag=f"{key}-report"):

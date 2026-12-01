@@ -6,7 +6,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import clock, emulator, heartbeat, limits, reports, run, schedule, t3, threads
+from . import clock, emulator, heartbeat, limits, reports, run, schedule, t3, threads, watch
 from . import config as C
 from . import state as S
 from .fsio import FileLock, dump_json, load_json, move, read_text, write_atomic
@@ -644,7 +644,7 @@ def park_stopped(ctx, m, text, note):
     emit("REPORT", f"{key} usage limit → waiting_limit resumeAt={m['resumeAt'] or hint or '?'}; "
                    f"after reset: mm resume {key} --kind limit")
     if at or hint:
-        emit("TODO", f"after the reset (the check-in's mm sync prints DUE when resumeAt passes): "
+        emit("TODO", f"after the reset (mm watch, or mm sync, says DUE once resumeAt passes): "
                      f"mm resume {key} --kind limit (same thread, context kept)")
     else:
         emit("TODO", f"ask user: when does the usage limit for {key}'s worker reset? then mm set {key} resumeAt=<iso>")
@@ -909,7 +909,9 @@ def drain_finish(ctx):
         scrub(ctx, st)
         st["config"]["draining"] = False
         S.save(ctx, st)
-    emit("TODO", "delete the \"mm check-in\" scheduled task for this run (list_scheduled_tasks, delete_scheduled_task)")
+    ctx.act("stop the watcher", watch.stop, ctx)
+    emit("TODO", "if this run has an \"mm check-in\" scheduled task, delete it (list_scheduled_tasks, "
+                 "delete_scheduled_task)")
     emit("HANDOFF", "paste below as-is")
     print(handoff(st, dirty), flush=True)
     return 0
@@ -1017,16 +1019,87 @@ def running_threads(ctx, st, pending):
 
 
 def look_up(ids):
-    """{thread: status} for every thread the t3 CLI can answer for."""
+    """{thread: {status, run}} for every thread the t3 CLI can answer for."""
     found = {}
     for thread in ids:
         try:
-            status = t3.status(thread)
+            info = t3.info(thread)
         except t3.Failed:
             continue
-        if status in threads.ACTIVE + threads.STOPPED:
-            found[thread] = status
+        if info["status"] in threads.ACTIVE + threads.STOPPED:
+            found[thread] = info
     return found
+
+
+def judge(ctx, st, pending, seen, listed):
+    """What each running mission needs, as findings {kind, key, text, send, stalled, threads}. `seen` =
+    {thread: status}. `listed`: a thread without a status is one to look up (CHECK) rather than one the caller left
+    out (MISSING). `send` = (who, thread, message) when a message to that thread is all it takes; `stalled` = its
+    threads stopped (counts toward STALL_LIMIT). Changes nothing."""
+    def found(kind, key, text, send=None, stalled=False, ids=()):
+        return {"kind": kind, "key": key, "text": text, "send": send, "stalled": stalled,
+                "threads": [t for t in ids if t]}
+
+    out = []
+    for ln in st.get("lanes", []):
+        key = ln.get("current")
+        m = S.mission(st, key) if key else None
+        if not m:
+            continue
+        if key in pending:
+            out.append(found("REPORT", key, f"{key} report pending → mm done {key}"))
+            continue
+        if m.get("status") == "waiting_limit":
+            at = clock.parse_iso(m.get("resumeAt"))
+            if at and at <= clock.now():
+                out.append(found("DUE", key, f"{key} usage limit reset → mm resume {key} --kind limit"))
+            continue
+        if m.get("status") != "running":
+            continue
+        wid, rid = lane_threads(ctx, ln, key)
+        if not wid:
+            out.append(found("STOPPED", key, f"{key} no worker thread recorded → t3_thread_list titleContains "
+                             f"\"mm {ln['id']} {key}\": found → mm record {key} --thread <id>; none → "
+                             f"mm record {key} --failed \"launch lost\""))
+            continue
+        ids = (wid, rid)
+        if any(t and t not in seen for t in ids):
+            if listed:
+                out.append(found("CHECK", key, f"{key} worker={wid}" + (f" reviewer={rid}" if rid else ""), ids=ids))
+            else:
+                missing = ", ".join(t for t in ids if t and t not in seen)
+                out.append(found("MISSING", key, f"{key}: no status given for {missing}"))
+        elif seen[wid] in threads.ACTIVE:
+            out.append(found("OK", key, f"{key} worker {seen[wid]}"))
+        elif rid and seen[rid] in threads.ACTIVE:
+            out.append(found("OK", key, f"{key} waiting on its reviewer ({seen[rid]})"))
+        elif rid and seen[rid] in ("interrupted", "failed", "cancelled"):
+            out.append(found("STOPPED", key, f"{key} reviewer {seen[rid]} → continue the SAME reviewer thread:",
+                             (f"{key}-reviewer", rid, "Your review stopped before you finished (usage limit, restart "
+                              "or interrupt). Your context is intact: continue from where you stopped and finish the "
+                              "protocol, including the final message to the worker thread."), True, ids))
+        elif rid:
+            out.append(found("STOPPED", key, f"{key} reviewer finished but the worker was not woken:",
+                             (key, wid, f"Your reviewer's turn ended. Run: MM review check {key} and continue your "
+                              "review loop."), True, ids))
+        elif seen[wid] == "failed":
+            out.append(found("STOPPED", key, f"{key} worker failed → read its error (t3_thread_read), then "
+                             f"mm done {key} --error \"<error text>\"", stalled=True, ids=ids))
+        else:
+            out.append(found("STOPPED", key, f"{key} worker {seen[wid]} without a report → mm resume {key} --kind "
+                             "stuck (same thread, context kept)", stalled=True, ids=ids))
+    return out
+
+
+def count_stall(m, finding):
+    """Count one more stop in a row; past STALL_LIMIT the finding becomes a question for the user."""
+    m["stalls"] = m.get("stalls", 0) + 1
+    if m["stalls"] <= STALL_LIMIT:
+        return finding
+    key = finding["key"]
+    return {**finding, "kind": "ASK", "send": None,
+            "text": f"{key} stopped {m['stalls']} times in a row → read its thread (t3_thread_read), tell the user "
+                    "why and ask how to continue"}
 
 
 def cmd_sync(ctx, args):
@@ -1043,72 +1116,30 @@ def cmd_sync(ctx, args):
         seen[thread] = status
     pending = {k for k, _ in pending_reports(ctx)}
     if not args.pairs:  # before the lock: each lookup is a CLI call
-        seen = look_up(running_threads(ctx, S.load(ctx), pending))
+        found = look_up(running_threads(ctx, S.load(ctx), pending))
+        seen = {thread: info["status"] for thread, info in found.items()}
     wanted = []
     sends = []  # delivered after the lock is released
     with state_lock(ctx):
         st = S.load(ctx)
-        for ln in st.get("lanes", []):
-            key = ln.get("current")
-            m = S.mission(st, key) if key else None
-            if not m:
-                continue
-            if key in pending:
-                emit("REPORT", f"{key} report pending → mm done {key}")
-                continue
-            if m.get("status") == "waiting_limit":
-                at = clock.parse_iso(m.get("resumeAt"))
-                if at and at <= clock.now():
-                    emit("DUE", f"{key} usage limit reset → mm resume {key} --kind limit")
-                continue
-            if m.get("status") != "running":
-                continue
-            wid, rid = lane_threads(ctx, ln, key)
-            if not wid:
-                emit("STOPPED", f"{key} no worker thread recorded → t3_thread_list titleContains \"mm {ln['id']} {key}\": "
-                                f"found → mm record {key} --thread <id>; none → mm record {key} --failed \"launch lost\"")
-                continue
-            if not args.pairs and any(t and t not in seen for t in (wid, rid)):
-                emit("CHECK", f"{key} worker={wid}" + (f" reviewer={rid}" if rid else ""))
-                wanted += [wid] + ([rid] if rid else [])
-                continue
-            need = [t for t in (wid, rid) if t and t not in seen]
-            if need:
-                emit("MISSING", f"{key}: no status given for {', '.join(need)}")
-                continue
-            if seen[wid] in threads.ACTIVE:
+        for finding in judge(ctx, st, pending, seen, listed=not args.pairs):
+            m = S.mission(st, finding["key"])
+            if finding["stalled"]:
+                finding = count_stall(m, finding)
+            elif finding["kind"] == "OK":
                 m.pop("stalls", None)
-                emit("OK", f"{key} worker {seen[wid]}")
-                continue
-            if rid and seen[rid] in threads.ACTIVE:
-                m.pop("stalls", None)
-                emit("OK", f"{key} waiting on its reviewer ({seen[rid]})")
-                continue
-            m["stalls"] = m.get("stalls", 0) + 1
-            if m["stalls"] > STALL_LIMIT:
-                emit("ASK", f"{key} stopped {m['stalls']} times in a row (worker {seen[wid]}) → read its thread "
-                            f"(t3_thread_read), tell the user why and ask how to continue")
-            elif rid and seen[rid] in ("interrupted", "failed", "cancelled"):
-                emit("STOPPED", f"{key} reviewer {seen[rid]} → continue the SAME reviewer thread:")
-                sends.append((f"{key}-reviewer", rid, "Your review stopped before you finished (usage limit, restart "
-                              "or interrupt). Your context is intact: continue from where you stopped and finish the "
-                              "protocol, including the final message to the worker thread."))
-            elif rid:
-                emit("STOPPED", f"{key} reviewer finished but the worker was not woken:")
-                sends.append((key, wid, f"Your reviewer's turn ended. Run: MM review check {key} and continue your "
-                              "review loop."))
-            elif seen[wid] == "failed":
-                emit("STOPPED", f"{key} worker failed → read its error (t3_thread_read), then "
-                                f"mm done {key} --error \"<error text>\"")
-            else:
-                emit("STOPPED", f"{key} worker {seen[wid]} without a report → mm resume {key} --kind stuck "
-                                f"(same thread, context kept)")
+            elif finding["kind"] == "CHECK":
+                wanted += finding["threads"]
+            emit(finding["kind"], finding["text"])
+            if finding["send"]:
+                sends.append(finding["send"])
         S.save(ctx, st)
     for who, thread, text in sends:
         threads.deliver(ctx, who, thread, text)
     if wanted:
         emit("TODO", "look up each listed thread's status (t3_thread_list, or t3_thread_read), then: mm sync "
                      + " ".join(f"{t}=<status>" for t in wanted))
+    watch.ensure(ctx)
     return 0
 
 

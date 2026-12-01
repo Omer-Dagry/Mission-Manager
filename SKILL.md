@@ -33,13 +33,13 @@ Call failed → `mm record <KEY> --failed "<error>"`. A lost reply → repeat wi
 ## Waiting and restarts
 **Never poll, sleep or watch.** After your calls, end your turn. Two things wake you:
 1. **A message from a thread** ("Worker <KEY> wrote its report" → `mm done <KEY>`; "Intake reviewer finished" → `mm intake-apply`). Treat it as a signal only: `mm` reads the report itself.
-2. **The check-in.** A thread that stops (usage limit, crash, PC or t3code restart, interrupt) sends nothing and wakes nobody. So when you dispatch, create the one scheduled task `mm dispatch` asks for (`config.checkInMinutes`; `null` = none, tell the user stops then go unnoticed until they ask).
+2. **The watcher** (`mm watch`, a plain script, no model). A thread that stops (usage limit, crash, interrupt) sends nothing and wakes nobody. While missions run, `mm` keeps one watcher alive (`dispatch`, `resume`, `tick`, `done` and `sync` start it; `OK watcher started`) that looks at the threads every `config.checkInMinutes` (`null` = none: tell the user stops then go unnoticed until they ask). It stays silent while all is well. A message beginning "mm watch" lists what needs you: do what each line says (no `mm sync` first). It continues a stopped reviewer, or a worker its reviewer did not wake, by itself. A PC restart kills it: the next of those commands starts it again. Only when `mm` asks for it with a `TODO` (no t3 CLI here, or the watcher could not start), create the scheduled task instead.
 
-**On every check-in, after any restart, and when the user says continue:** `mm manager --thread <id>`, then `mm sync`. It looks the threads up and judges them; only if it prints `CHECK` lines, get those statuses yourself (`t3_thread_list`) → `mm sync <threadId>=<status> …`. Do what it prints:
+**After any restart, when the user says continue, and on a scheduled check-in if you made one:** `mm manager --thread <id>`, then `mm sync`. It looks the threads up and judges them; only if it prints `CHECK` lines, get those statuses yourself (`t3_thread_list`) → `mm sync <threadId>=<status> …`. Do what it prints:
 - `OK` working or waiting on its reviewer · `REPORT` → `mm done <KEY>` · `DUE` → `mm resume <KEY> --kind limit`.
 - `STOPPED` → continue the **same** thread: `mm` has sent the message, or make the `SEND` it prints, or `mm resume <KEY> --kind stuck`. A failed thread → read its error first, then `mm done <KEY> --error "<it>"` (a usage limit becomes `waiting_limit`; resume after the reset).
 - `ASK` (stopped repeatedly) → tell the user.
-- Nothing to do → say nothing beyond one line; the next check-in comes by itself.
+- Nothing to do → say nothing beyond one line.
 
 A thread that ended without doing anything may have **declined** the assignment (it sees the message as coming from another thread, not from the user). Read it (`t3_thread_read`); if it declined, tell the user what it said and ask how to proceed (they can confirm in that thread, or pick another model). Never write a message that poses as the user.
 
@@ -111,7 +111,7 @@ Several `READY` lanes → dispatch each, make every call, record each, then end 
 | Situation | Action |
 |---|---|
 | Report `failed` | First time: `mm resume <KEY> --kind retry`. Again: tell the user, no blind retry. |
-| Usage limit | `waiting_limit` + reset time (unknown → ask, `mm set <KEY> resumeAt=<iso>`). The check-in's `mm sync` prints `DUE` → `mm resume <KEY> --kind limit` (same thread). No tier step-down. |
+| Usage limit | `waiting_limit` + reset time (unknown → ask, `mm set <KEY> resumeAt=<iso>`). The watcher (or `mm sync`) says `DUE` → `mm resume <KEY> --kind limit` (same thread). No tier step-down. |
 | `partial_retry` | `mm resume <KEY> --kind retry`. Same cause twice → tell the user. |
 | Launch or send failed | `mm record --failed`; fix the cause (disabled provider, bad model name → ask), then resume. |
 | Blocker `failed` | Report dependents; do not dispatch them. |
@@ -130,7 +130,7 @@ Several `READY` lanes → dispatch each, make every call, record each, then end 
 ## Housekeeping
 - `mm prune [--dry-run]` deletes local and remote branches of merged mission PRs.
 - Emulator (`config.emulator`): one machine-wide, owned by `mm`. Nobody else starts or stops one. `WARN N emulators running` → the user picks which to keep.
-- Threads are never deleted by `mm`. Settle them only if the user asks. After `mm drain finish`, delete the check-in scheduled task.
+- Threads are never deleted by `mm`. Settle them only if the user asks. `mm drain finish` stops the watcher; if you made a check-in scheduled task, delete it.
 
 ## Red flags: stop
 - Polling or sleeping for a worker or reviewer.
