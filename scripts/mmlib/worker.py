@@ -808,6 +808,10 @@ def cmd_test(ctx, args):
         emit("PASS", tail.strip())
         return 0
     write_atomic(log, f"$ {command}\n{text}")
+    if ok:  # tolerated: reported as a pass, or the caller's harness reads exit 1 as a failed step
+        emit("PASS", f"only failures the base branch already has: {', '.join(names[:20])} {tail.strip()} "
+                     f"log={fwd(log)}")
+        return 0
     emit("FAIL", f"exit={r.code}{tail} log={fwd(log)}")
     if names:
         sub(f"failing: {', '.join(names[:20])}" + (f" (+{len(names) - 20})" if len(names) > 20 else ""))

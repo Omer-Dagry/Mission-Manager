@@ -144,7 +144,7 @@ Run inside the lane worktree (refused elsewhere). Full call is in the worker pro
 | Heartbeat | automatic (`mm hb K <phase> [pr]` as a fallback) |
 
 ## Delivery gate
-A commit reaches the base branch only with a test proof. `mm test` writes it when the full `testCommand` ran on a clean tree (untracked files included), HEAD and tracked files did not change during the run, and it passed. A failing run still counts when it only fails the way the base branch does: the `--baseline` was taken on a clean commit of `origin/<base>`, the exit code is the same, the run names failing tests and none is new. A focused command never counts; a later failed full run on the same commit withdraws the proof.
+A commit reaches the base branch only with a test proof. `mm test` writes it when the full `testCommand` ran on a clean tree (untracked files included), HEAD and tracked files did not change during the run, and it passed. A failing run still counts when it only fails the way the base branch does: the `--baseline` was taken on a clean commit of `origin/<base>`, the exit code is the same, the run names failing tests and none is new; it prints `PASS only failures the base branch already has` and exits 0. A focused command never counts; a later failed full run on the same commit withdraws the proof.
 
 Required by `mm push`, `mm review merge` (the PR head, pinned with `--match-head-commit`), `mm report --status merged`, and in push delivery by the lane's `pre-push` hook. Tests paused → merging and pushing are refused even with an earlier proof. Limits: the hook cannot see `gh pr merge` or `git push --no-verify` (both forbidden to workers), and a PR that is behind its base is proven on its own head, not on the rebased result.
 

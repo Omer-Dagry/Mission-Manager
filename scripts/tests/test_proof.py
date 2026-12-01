@@ -112,6 +112,14 @@ class Recording(ProofTest):
         self.assertTrue(self.proven(), out)
         self.assertIn(["git", "merge-base", "--is-ancestor", BASE_SHA, "origin/staging"], self.fake.calls)
 
+    def test_a_tolerated_run_reads_as_a_pass(self):
+        """`PROVEN` followed by `FAIL` and exit 1 made a worker's harness mark the command as failed."""
+        out = self.known_failures()
+        code, out = self.mm("test", "A-1", "--compare")
+        self.assertEqual(code, 0, out)
+        self.assertFalse([l for l in out.splitlines() if l.startswith("FAIL")], out)
+        self.assertRegex(out, r"(?m)^PASS only failures the base branch already has")
+
     def test_baseline_taken_on_the_workers_own_commit_tolerates_nothing(self):
         out = self.known_failures(baseline_in_base=False)
         self.assertFalse(self.proven(), out)
