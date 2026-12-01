@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import clock, emulator, heartbeat, jira, run, threads
+from . import clock, emulator, heartbeat, jira, proof, run, threads
 from . import config as C
 from . import state as S
 from .fsio import dump_json, load_json, read_text, write_atomic
@@ -680,6 +680,8 @@ def cmd_test(ctx, args):
     command = " ".join(args.command).strip() if args.command else st["config"].get("testCommand", "")
     if not command:
         raise UsageError("no test command: pass -- <command> or set config.testCommand")
+    configured = st["config"].get("testCommand", "")
+    full = bool(configured) and normalize_command(command) == normalize_command(configured)  # only this can prove
     if re.search(r"\s-(?: \w){3,}(?:\s|$)", command):  # e.g. "- S k i p D o c k e r": spaced out by the caller
         raise UsageError("test command has a character-spaced flag (e.g. '- S k i p'); re-send it unspaced")
     normalized = normalize_command(command)
@@ -707,6 +709,7 @@ def cmd_test(ctx, args):
     emu_lock = TestLock(ctx, args.key, 1, name="emulator") if emu else None
     run_started = None
     env_extra = {}
+    before = proof.snapshot()
 
     def tick():  # heartbeat + keep the locks and port lease fresh while the suite runs
         write_hb(ctx, args.key, "testing")
@@ -764,13 +767,15 @@ def cmd_test(ctx, args):
     summary = [l.strip() for l in text.splitlines() if SUMMARY_LINE.search(l)][-3:]
     base_path = ctx.p("status", f"{args.key}.baseline.json")
     if args.baseline and not getattr(r, "timed_out", False):  # a killed run's failure set is partial: no baseline
-        dump_json(base_path, {"failing": names, "code": r.code, "at": clock.iso()})
+        dump_json(base_path, {"failing": names, "code": r.code, "at": clock.iso(), **proof.baseline_info(before)})
     for lk in (emu_lock, lock):
         if lk and lk.note:
             emit("LOCK", f"{lk.note} → note in report NOTES")
     tail = f" ({mins:.0f}m" + (f", queued {queued:.0f}m" if queued >= 1 else "") + ")" + (
         f" — {' | '.join(summary)}" if summary else "")
     if getattr(r, "timed_out", False):
+        if full:
+            proof.forget(ctx, before["sha"])
         write_atomic(log, f"$ {command}\n{text}")
         emit("TIMEOUT", f"run exceeded {limit_min}m ({kind}; queue wait not counted), process tree killed{tail} "
                         f"log={fwd(log)} → rerun once; TIMEOUT again → report failed, NOTES: hung step from log")
@@ -781,9 +786,23 @@ def cmd_test(ctx, args):
         base = set(load_json(base_path).get("failing", []))
         new = sorted(set(names) - base)
         fixed = sorted(base - set(names))
-        args.same_as_baseline = not new
-        verdict = "SAME failures as baseline" if not new else f"NEW failures: {', '.join(new[:20])}"
+        if r.code and not names:
+            verdict = "cannot compare: the run failed without naming a failing test"
+        else:
+            verdict = "SAME failures as baseline" if not new else f"NEW failures: {', '.join(new[:20])}"
         emit("BASELINE", verdict + (f"; now passing: {', '.join(fixed[:10])}" if fixed else ""))
+    ok, why = r.code == 0, None
+    if not ok and args.compare:
+        ok, why = proof.tolerated(ctx, args.key, m.get("base") or cfg["baseBranch"], r.code, names)
+        args.same_as_baseline = ok  # lets mm rebase continue past failures the base branch already has
+    if full:
+        moved = proof.changed_during_run(before)
+        if ok and not moved:
+            proof.record(ctx, before["sha"], args.key, command, "pass" if r.code == 0 else "baseline")
+            emit("PROVEN", f"{before['sha'][:7]} may be delivered" + (" (only base-branch failures)" if r.code else ""))
+        else:
+            proof.forget(ctx, before["sha"])
+            emit("NOT PROVEN", moved or why or "the run failed")
     if r.code == 0:
         emit("PASS", tail.strip())
         return 0
@@ -1195,11 +1214,15 @@ def cmd_review_merge(ctx, args):
     v = verdict(res)
     if v != "APPROVED":
         raise MMError(f"refusing to merge: verdict {v} (needs APPROVED; run mm review check {args.key})")
+    proof.require(ctx, res["head"], args.key)
     write_hb(ctx, args.key, "merging", res["pr"])
-    r = run.run(["gh", "pr", "merge", str(res["pr"]), "--rebase"], timeout=120)
+    r = run.run(["gh", "pr", "merge", str(res["pr"]), "--rebase", "--match-head-commit", res["head"]], timeout=120)
     if not r.ok:
         emit("REFUSED", f"{short(r.err or r.out, 240)} → conflict: sibling fix (l10n only); else escalate")
         return 1
+    rv = load_review(ctx, args.key)
+    rv["delivered"] = res["head"]
+    save_review(ctx, args.key, rv)
     run.run(["gh", "pr", "comment", str(res["pr"]), "--body",
              f"{res['selfTag']} merged after review round {res['round']}."], timeout=60)
     note = delete_remote_branch(ctx, args.key)
@@ -1234,17 +1257,19 @@ def cmd_push(ctx, args):
     if st["config"].get("delivery") != "push":
         raise UsageError("delivery is pr: open a PR instead (mm push is for delivery = push)")
     refuse_if_paused(ctx, args.key)
+    sha = proof.head()
+    proof.require(ctx, sha, args.key)
     base = m.get("base") or st["config"]["baseBranch"]
     before = run.run(["git", "rev-parse", f"origin/{base}"])
     if not before.ok:
         raise MMError(f"cannot resolve origin/{base}: {short(before.err, 160)}")
     write_hb(ctx, args.key, "merging")
-    r = run.run(["git", "push", "origin", f"HEAD:{base}"], timeout=300)
+    r = run.run(["git", "push", "origin", f"{sha}:refs/heads/{base}"], timeout=300)
     if not r.ok:
         emit("REFUSED", f"{short(r.err or r.out, 240)} → escalate")
         return 1
     rv = load_review(ctx, args.key)
-    rv["pushBase"] = before.out.strip()
+    rv.update(pushBase=before.out.strip(), delivered=sha)
     save_review(ctx, args.key, rv)
     emit("OK", f"pushed to {base} → mm report {args.key} --status merged …")
     return 0
@@ -1320,6 +1345,8 @@ def cmd_report(ctx, args):
         if st["config"].get("delivery") == "pr" and not (rv.get("url") or rv.get("pr")):
             raise UsageError(f"awaiting_tests needs an open PR with a review: mm pr {args.key} … first")
         args.tests = args.tests or S.PAUSED_NOTE
+    if status == "merged":
+        proof.require(ctx, rv.get("delivered") or proof.head(), args.key)
     since = args.base_sha or rv.get("pushBase") or f"origin/{base}"  # after mm push, origin/<base> == HEAD
     commits = _lines(run.run(["git", "log", "--format=%h %s", f"{since}..HEAD"]))
     files = _lines(run.run(["git", "diff", "--name-only", f"{since}...HEAD"]))

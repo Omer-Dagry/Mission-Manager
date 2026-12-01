@@ -309,7 +309,7 @@ class Guard(unittest.TestCase):
         self.assertIn("base branch", self.check("staging"))
         self.assertIn("non-fast-forward", self.check("feat/other", ancestor=False))
         self.assertIn("deleting", self.check("feat/A-1", local=self.ZERO))
-        self.assertIsNone(self.check("staging", delivery="push"))
+        self.assertIn("not proven", self.check("staging", delivery="push"))  # proof gate: test_proof.HookGate
         self.assertIn("non-fast-forward", self.check("staging", delivery="push", ancestor=False, branch="staging"))
 
 
@@ -348,8 +348,8 @@ class GuardRealGit(unittest.TestCase):
 
     def test_blocks_base_push_and_chains_original(self):
         git = lambda *a: run.run(["git", *a], cwd=self.repo)
-        self.assertIsNone(hooks.install(git, self.tmp / "hooks L1", str(self.wt), "staging", "pr"))
-        self.assertIsNone(hooks.install(git, self.tmp / "hooks L1", str(self.wt), "staging", "pr"))  # idempotent
+        self.assertIsNone(hooks.install(git, self.tmp / "hooks L1", str(self.wt), "staging", "pr", self.tmp / "tested"))
+        self.assertIsNone(hooks.install(git, self.tmp / "hooks L1", str(self.wt), "staging", "pr", self.tmp / "tested"))  # idempotent
         (self.wt / "b").write_text("2", encoding="utf-8")
         self.sh(self.wt, "add", "b")
         self.sh(self.wt, "commit", "-qm", "two")
@@ -361,6 +361,20 @@ class GuardRealGit(unittest.TestCase):
         self.assertTrue((self.tmp / "chained").exists())
         main = self.sh(self.repo, "config", "--get", "core.hooksPath", ok=False)
         self.assertEqual(main.stdout.strip(), "")
+
+    def test_push_delivery_needs_a_test_proof_for_the_pushed_commit(self):
+        git = lambda *a: run.run(["git", *a], cwd=self.repo)
+        tested = self.tmp / "tested dir"
+        self.assertIsNone(hooks.install(git, self.tmp / "hooks L1", str(self.wt), "staging", "push", tested))
+        (self.wt / "b").write_text("2", encoding="utf-8")
+        self.sh(self.wt, "add", "b")
+        self.sh(self.wt, "commit", "-qm", "two")
+        blocked = self.sh(self.wt, "push", "origin", "HEAD:staging", ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("not proven", blocked.stderr)
+        tested.mkdir()
+        (tested / self.sh(self.wt, "rev-parse", "HEAD").stdout.strip()).write_text("{}", encoding="utf-8")
+        self.sh(self.wt, "push", "-q", "origin", "HEAD:staging")
 
 
 if __name__ == "__main__":

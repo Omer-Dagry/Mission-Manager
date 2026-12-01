@@ -513,6 +513,7 @@ class WorktreeGuard(WorkerTest):
             code, out = self.mm(*argv)
             self.assertEqual(code, 2, out)
             self.assertIn("run this from the lane worktree", out)
+        self.proven_head(HEAD)
         old = os.getcwd()
         os.chdir(wt)
         try:
@@ -579,6 +580,10 @@ class Check(WorkerTest):
 
 
 class ReplyMerge(WorkerTest):
+    def setUp(self):
+        super().setUp()
+        self.proven_head(HEAD)
+
     def test_reply_fixed_and_declined(self):
         self.pr(threads=[thread("T1", [comment("x")]), thread("T2", [comment("y")])])
         self.mm("review", "check", "A-1")
@@ -601,7 +606,7 @@ class ReplyMerge(WorkerTest):
         self.pr(comments=[comment("Approved 3fa9c21")])
         code, out = self.mm("review", "merge", "A-1")
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.fake.called("gh", "pr", "merge")[0], ["gh", "pr", "merge", "14", "--rebase"])
+        self.assertEqual(self.fake.called("gh", "pr", "merge")[0], ["gh", "pr", "merge", "14", "--rebase", "--match-head-commit", HEAD])
         self.assertIn("--body", self.fake.called("gh", "pr", "comment")[0])
         dele = self.fake.called("gh", "api", "-X", "DELETE")[0]
         self.assertEqual(dele[-1], "repos/own/rep/git/refs/heads/feat/A-1")
@@ -623,6 +628,10 @@ class ReplyMerge(WorkerTest):
 
 
 class Report(WorkerTest):
+    def setUp(self):
+        super().setUp()
+        self.proven_head(HEAD)
+
     def test_report_from_git(self):
         self.review_json(url=URL, round=2)
         self.fake.on(["git", "log"], Result(0, "abc1234 feat(x): one\ndef5678 test(x): two\n"))
@@ -640,6 +649,10 @@ class Report(WorkerTest):
 
 
 class Push(WorkerTest):
+    def setUp(self):
+        super().setUp()
+        self.proven_head(HEAD)
+
     def test_push_then_report_uses_old_base(self):
         self.assertEqual(self.mm("push", "A-1")[0], 2)  # delivery is pr
         st = self.state()
@@ -652,7 +665,7 @@ class Push(WorkerTest):
         self.assertIn("REFUSED protected branch", out)
         self.fake.on(["git", "push"], Result(0))
         self.assertEqual(self.mm("push", "A-1")[0], 0)
-        self.assertEqual(self.fake.called("git", "push")[-1], ["git", "push", "origin", "HEAD:staging"])
+        self.assertEqual(self.fake.called("git", "push")[-1], ["git", "push", "origin", f"{HEAD}:refs/heads/staging"])
         self.mm("report", "A-1", "--status", "merged", "--summary", "s")
         self.assertTrue(self.fake.called("git", "log", "--format=%h %s", "b0b0b0b..HEAD"))
 

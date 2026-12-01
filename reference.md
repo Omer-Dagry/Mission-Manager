@@ -96,6 +96,7 @@ Written only by `mm` (atomic, locked). Never read into context; use `mm status`.
 | `prompts/` | rendered worker, resume, reviewer and intake prompts |
 | `reports/<KEY>.md` → `reports/ingested/` | worker's final report; waiting to be ingested, then history |
 | `status/` | heartbeat, review state, test baseline per mission |
+| `tested/<sha>` | test proof: the full test command passed on that commit (see Delivery gate) |
 | `hooks/<lane>/` | the lane worktree's git hooks (guard + shims for the repo's own hooks) |
 | `locks/`, `logs/`, `archived/` | test and emulator locks, logs, archive |
 
@@ -136,11 +137,16 @@ Run inside the lane worktree (refused elsewhere). Full call is in the worker pro
 | Ask for review | `mm review request K [N] [--level L] [--new-reviewer]` → `LAUNCH REVIEW {json}`, or `SEND REVIEW {json}` to the same reviewer · `mm review record K --thread t` after a launch |
 | Judge PR | `mm review check K` → `APPROVED` / `CHANGES` + `THREAD …` / `CONFLICT` / `PENDING` / `BLOCKED` / `RETURNED` / `OVER` / `MERGED` / `NONE` |
 | Reply / comment | `mm review reply K <thread>... --fixed "t" \| --declined "t" \| --batch f.json` · `mm review comment K "text"` |
-| Merge | `mm review merge K [--summary … --areas … --tests … --notes …]` (refuses unless `APPROVED`) |
+| Merge | `mm review merge K [--summary … --areas … --tests … --notes …]` (refuses unless `APPROVED` and the PR head is proven) |
 | Translation conflict | `mm l10n-resolve K` (only with `conflictResolver: "flutter-l10n"`) |
-| Push mode | `mm push K` |
+| Push mode | `mm push K` (refuses unless HEAD is proven) |
 | Report | `mm report K --status merged\|failed\|needs_decision\|partial\|awaiting_tests --summary … --areas a,b --tests … [--notes …] [--question …]` → writes the report, prints `SEND MANAGER {json}` |
 | Heartbeat | automatic (`mm hb K <phase> [pr]` as a fallback) |
+
+## Delivery gate
+A commit reaches the base branch only with a test proof. `mm test` writes it when the full `testCommand` ran on a clean tree (untracked files included), HEAD and tracked files did not change during the run, and it passed. A failing run still counts when it only fails the way the base branch does: the `--baseline` was taken on a clean commit of `origin/<base>`, the exit code is the same, the run names failing tests and none is new. A focused command never counts; a later failed full run on the same commit withdraws the proof.
+
+Required by `mm push`, `mm review merge` (the PR head, pinned with `--match-head-commit`), `mm report --status merged`, and in push delivery by the lane's `pre-push` hook. Tests paused → merging and pushing are refused even with an earlier proof. Limits: the hook cannot see `gh pr merge` or `git push --no-verify` (both forbidden to workers), and a PR that is behind its base is proven on its own head, not on the rebased result.
 
 ## Threads
 Every worker, reviewer and intake reviewer is a top-level t3code thread (`t3_thread_launch`), never a delegated subagent. Workers bind to their lane worktree (`existing_worktree`). A top-level thread wakes nobody when it ends, so:

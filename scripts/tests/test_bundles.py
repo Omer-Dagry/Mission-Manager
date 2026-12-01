@@ -448,7 +448,8 @@ class Rebase(WorkerTest):
     def test_configured_resolver_runs_and_non_mechanical_escalates(self):
         self.assertEqual(self.conflict("flutter-l10n"), [1])
     def test_same_failures_as_baseline_is_ok_new_failures_stop(self):
-        self.p("status", "A-1.baseline.json").write_text(json.dumps({"failing": ["t1"], "code": 1}), encoding="utf-8")
+        self.p("status", "A-1.baseline.json").write_text(
+            json.dumps({"failing": ["t1"], "code": 1, "sha": "ba5e000", "clean": True}), encoding="utf-8")
         for shell in ("bash", "cmd"):
             self.fake.on([shell], Result(1, "Failed t1\n"))
         code, out = self.mm("rebase", "A-1")
@@ -489,6 +490,7 @@ class ReplyBatchAndMerge(WorkerTest):
         self.assertEqual(self.mm("review", "reply", "A-1", "T1", "--fixed", "a", "--declined", "b")[0], 2)
 
     def test_merge_with_summary_writes_report(self):
+        self.proven_head(HEAD)
         self.pr(comments=[comment("Approved 3fa9c21")])
         self.fake.on(["git", "log"], Result(0, "abc1 feat: x\n"))
         code, out = self.mm("review", "merge", "A-1", "--summary", "did it", "--areas", "backend/x", "--tests", "green")

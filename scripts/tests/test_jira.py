@@ -107,6 +107,10 @@ class Review(JiraTest):
 
 
 class DoneOnReport(JiraTest):
+    def setUp(self):
+        super().setUp()
+        self.proven_head("3fa9c21d00aa")
+
     def test_merged_report_moves_ticket(self):
         self.fake.on(["acli", "jira", "workitem", "view"], ticket("In Review"))
         code, out = self.mm("report", "A-1", "--status", "merged", "--summary", "s")

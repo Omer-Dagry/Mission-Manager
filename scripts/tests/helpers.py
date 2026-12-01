@@ -158,6 +158,12 @@ class MMTest(unittest.TestCase):
         st["config"] = {**self.config(), "draining": st.get("draining", False)}
         return st
 
+    def proven_head(self, sha):
+        """HEAD is `sha` and the full test command already passed on it (what the delivery gate requires)."""
+        self.fake.on(["git", "rev-parse", "HEAD"], Result(0, sha + "\n"))
+        self.p("tested").mkdir(parents=True, exist_ok=True)
+        self.p("tested", sha).write_text("{}", encoding="utf-8")
+
     def report(self, key, text):
         path = self.p("reports", f"{key}.md")
         path.write_text(text, encoding="utf-8")

@@ -2,9 +2,10 @@
 
 The lane worktree gets its own core.hooksPath (needs extensions.worktreeConfig), so the main checkout is
 untouched. Existing repo hooks keep running: each gets a shim, and pre-push chains after the guard.
+With delivery = push it also refuses a base-branch push of a commit without a test proof (see proof.py).
 The guard only sees pushes; it cannot stop local commands, and `git push --no-verify` skips it.
 
-Also runnable as the hook itself: python hooks.py <base> <delivery> <original-pre-push|-> <remote> <url>
+Also runnable as the hook itself: python hooks.py <base> <delivery> <tested-dir> <original-pre-push|-> <remote> <url>
 """
 import os
 import shlex
@@ -20,7 +21,7 @@ def _sh(path):
     return shlex.quote(str(path).replace("\\", "/"))
 
 
-def verdict(base, delivery, branch, lines, is_ancestor):
+def verdict(base, delivery, branch, lines, is_ancestor, proven=lambda sha: False):
     """lines = pre-push stdin rows `local_ref local_sha remote_ref remote_sha`. Returns refusal text or None."""
     for line in lines:
         parts = line.split()
@@ -35,11 +36,13 @@ def verdict(base, delivery, branch, lines, is_ancestor):
         rewrite = remote_sha != ZERO and not is_ancestor(remote_sha, local_sha)
         if rewrite and (name == base or name != branch):
             return f"non-fast-forward push to {name} is not allowed (only your own checked-out branch)"
+        if name == base and not proven(local_sha):
+            return f"{local_sha[:7]} is not proven: the full test command has not passed on it (run mm test)"
     return None
 
 
 def main(argv):
-    base, delivery, original, *rest = argv
+    base, delivery, tested, original, *rest = argv
     data = sys.stdin.read()
 
     def git(*args):
@@ -47,7 +50,8 @@ def main(argv):
 
     branch = git("branch", "--show-current").stdout.strip()
     why = verdict(base, delivery, branch, data.splitlines(),
-                  lambda old, new: git("merge-base", "--is-ancestor", old, new).returncode == 0)
+                  lambda old, new: git("merge-base", "--is-ancestor", old, new).returncode == 0,
+                  lambda sha: (Path(tested) / sha).exists())
     if why:
         sys.stderr.write(f"mm pre-push guard: {why}\n")
         return 1
@@ -56,7 +60,7 @@ def main(argv):
     return 0
 
 
-def install(git, hooks_dir, worktree, base, delivery):
+def install(git, hooks_dir, worktree, base, delivery, tested):
     """git(*args) -> Result. Write hooks_dir and point the worktree's core.hooksPath at it.
     Returns an error text, or None."""
     r = git("config", "extensions.worktreeConfig", "true")
@@ -83,7 +87,7 @@ def install(git, hooks_dir, worktree, base, delivery):
     chain = _sh(originals["pre-push"]) if "pre-push" in originals else "-"
     _write(hooks_dir / "pre-push",
            f'#!/bin/sh\n{MARK}\nexec {_sh(sys.executable)} {_sh(Path(__file__).resolve())} '
-           f'{shlex.quote(base)} {shlex.quote(delivery)} {chain} "$@"\n')
+           f'{shlex.quote(base)} {shlex.quote(delivery)} {_sh(tested)} {chain} "$@"\n')
     r = git("-C", worktree, "config", "--worktree", "core.hooksPath", str(hooks_dir).replace("\\", "/"))
     return None if r.ok else f"git config --worktree core.hooksPath: {r.err.strip()}"
 

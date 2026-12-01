@@ -260,7 +260,8 @@ def cmd_next(ctx, args):
 # ---------- dispatch ----------
 
 def guard_worktree(ctx, st, ln, wt, base):
-    error = hooks.install(lambda *a: git(ctx, *a), ctx.p("hooks", ln["id"]), wt, base, st["config"]["delivery"])
+    error = hooks.install(lambda *a: git(ctx, *a), ctx.p("hooks", ln["id"]), wt, base, st["config"]["delivery"],
+                          ctx.p("tested"))
     if error:
         raise MMError(f"cannot install the pre-push guard in {wt}: {error}")
 
