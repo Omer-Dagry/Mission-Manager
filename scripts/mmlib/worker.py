@@ -887,6 +887,10 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
     ctx.act(f"write prompts/{path.name}", write_atomic, path, text)
     old = rv.get("reviewer") or {}
     reuse = old.get("thread") if not new_reviewer and old.get("level") == level else None
+    if old.get("thread") and not reuse and reviewer_running(old["thread"]):
+        emit("ERR", f"the reviewer thread {old['thread']} is still running: it may not have posted its verdict yet. "
+                    f"Wait for its message, then mm review check {key}; ask for a new reviewer only if it has stopped")
+        return False
     rv.update(pr=int(pr), sha=sha, triggeredAt=clock.iso(), lane=lane_id, level=level, requests=number,
               awaiting=True, reviewer={"thread": reuse, "level": level})
     save_review(ctx, key, rv)
@@ -934,6 +938,14 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
 
 
 CATALOG_CHARS = 90
+
+
+def reviewer_running(thread):
+    """Whether the t3 CLI says this thread is working. Unknown (no CLI, unreadable) counts as not running."""
+    try:
+        return t3.info(thread)["status"] in threads.ACTIVE
+    except t3.Failed:
+        return False
 
 
 def skill_summary(path):

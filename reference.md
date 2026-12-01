@@ -136,7 +136,7 @@ Run inside the lane worktree (refused elsewhere). Full call is in the worker pro
 | Emulator | `mm emulator ensure [--key K]` |
 | Rebase | `mm rebase K [--reason …] [--no-push]` → rebase, resolver, analyze, tests vs baseline; PR open and head moved → force-with-lease push, comment, new review request. `ESCALATE` on an unresolved conflict |
 | Open PR | `mm pr K --title … (--body … \| --body-file f) --tests "…" [--level L]` → push, PR, tests comment, ticket to review, review request |
-| Ask for review | `mm review request K [N] [--level L] [--new-reviewer]` → launches the reviewer or messages the same one; else `LAUNCH REVIEW {json}` / `SEND REVIEW {json}` + `mm review record K --thread t` after a launch |
+| Ask for review | `mm review request K [N] [--level L] [--new-reviewer]` (refused while the current reviewer thread is still running) → launches the reviewer or messages the same one; else `LAUNCH REVIEW {json}` / `SEND REVIEW {json}` + `mm review record K --thread t` after a launch |
 | Judge PR | `mm review check K` → `APPROVED` / `CHANGES` + `THREAD …` / `CONFLICT` / `PENDING` / `BLOCKED` / `RETURNED` / `OVER` / `MERGED` / `NONE` |
 | Reply / comment | `mm review reply K <thread>... --fixed "t" \| --declined "t" \| --batch f.json` · `mm review comment K "text"` |
 | Merge | `mm review merge K [--summary … --areas … --tests … --notes …]` (refuses unless `APPROVED` and the PR head is proven) |

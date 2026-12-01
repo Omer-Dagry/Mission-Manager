@@ -132,6 +132,21 @@ class ReviewLaunch(CliTest):
         self.assertNotIn("LAUNCH", out)
         self.assertIn('t3_thread_list titleContains "mm review #14 A-1"', out)
 
+    def test_a_second_reviewer_is_not_started_while_the_first_is_still_working(self):
+        """The worker asks for one when a check finds no verdict: a reviewer that has not posted yet looks the same."""
+        self.fake.on([CLI, "thread", "start"], ok(threadId="rev-9"))
+        self.request()
+        self.fake.on([CLI, "thread", "show"], shown("running"))
+        code, out = self.mm("review", "request", "A-1", "--new-reviewer")
+        self.assertEqual(code, 1, out)
+        self.assertIn("still running", out)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertEqual(self.reviewer(), "rev-9")
+        self.fake.on([CLI, "thread", "show"], shown("completed"))
+        self.fake.on([CLI, "thread", "start"], ok(threadId="rev-10"))
+        self.assertEqual(self.mm("review", "request", "A-1", "--new-reviewer")[0], 0)
+        self.assertEqual(self.reviewer(), "rev-10")
+
     def test_the_next_round_goes_to_the_same_reviewer(self):
         self.fake.on([CLI, "thread", "start"], ok(threadId="rev-9"))
         self.request()
