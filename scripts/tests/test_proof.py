@@ -3,7 +3,7 @@ import json
 import unittest
 
 from helpers import lane, mission
-from mmlib import hooks
+from mmlib import hooks, worker
 from mmlib.run import Result
 from test_worker import HEAD, URL, WorkerTest, comment
 
@@ -124,6 +124,25 @@ class Recording(ProofTest):
     def test_other_exit_code_proves_nothing(self):
         self.known_failures(now_code=139)
         self.assertFalse(self.proven())
+
+
+class UnittestOutput(unittest.TestCase):
+    """unittest ends with a count line, which is not a test, and reports crashed tests as ERROR."""
+
+    def test_count_line_is_not_a_test_name(self):
+        out = "FAIL: test_a (test_m.C.test_a)\nAssertionError: 1\nFAILED (failures=2, errors=1)"
+        self.assertEqual(worker.failing_names(out), ["test_a (test_m.C.test_a)"])
+
+    def test_errors_are_failing_tests(self):
+        out = "ERROR: test_b (test_m.C.test_b)\nFAILED (errors=1)"
+        self.assertEqual(worker.failing_names(out), ["test_b (test_m.C.test_b)"])
+
+    def test_same_method_name_in_another_class_is_another_test(self):
+        out = "FAIL: test_a (test_m.C.test_a)\nFAIL: test_a (test_m.D.test_a)"
+        self.assertEqual(len(worker.failing_names(out)), 2)
+
+    def test_tool_error_lines_are_not_test_names(self):
+        self.assertEqual(worker.failing_names("ERROR: could not connect to the daemon"), [])
 
 
 class Gate(ProofTest):

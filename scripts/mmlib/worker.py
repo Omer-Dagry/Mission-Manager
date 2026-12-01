@@ -89,10 +89,11 @@ def cmd_hb(ctx, args):
 FAIL_LINE = re.compile(r"(\bFAIL(ED)?\b|\bFailed\b|\[E\]|✗|Some tests failed|\berror\b.*:|Exception)", re.I)
 SUMMARY_LINE = re.compile(r"(Passed!|Failed!|All tests passed|Some tests failed|\d+ (tests? )?(passed|failed)|"
                           r"Total tests:|issues? found|No issues found|^\+\d+.*:)", re.I)
-NAME_PATTERNS = [re.compile(r"^\s*Failed (\S+)"),               # dotnet
+NAME_PATTERNS = [re.compile(r"^(?:FAIL|ERROR): (\S+ \([\w.]+\))"),  # unittest: name + class
+                 re.compile(r"^\s*Failed (\S+)"),               # dotnet
                  re.compile(r"^\s*\S*\s*\[E\]\s*(.+)$"),        # flutter expanded
                  re.compile(r"^.*?: (.+?) \[E\]$"),             # flutter compact
-                 re.compile(r"^FAIL(?:ED)?:? (\S+)")]           # generic
+                 re.compile(r"^FAIL(?:ED)?:? (?!\()(\S+)")]     # generic; "FAILED (failures=2)" is a count
 
 
 def failing_names(text):
