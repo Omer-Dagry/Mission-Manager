@@ -1,8 +1,10 @@
 """t3code thread requests. Every agent mm uses is its own top-level t3code thread (never a delegated subagent),
 so its context survives a usage limit, an interrupt or a restart and a later message continues it.
 
-mm cannot call t3code: it prints `LAUNCH <who> {t3_thread_launch arguments}` or
-`SEND <who> {t3_thread_send arguments}` and the agent reading the output makes that exact call.
+mm does what the t3code CLI can do itself (t3.py): sending messages, reading statuses, and starting a thread that
+gets its own new worktree. For the rest (a launch into a given folder), and whenever the CLI is missing or fails, it
+prints `LAUNCH <who> {t3_thread_launch arguments}` or `SEND <who> {t3_thread_send arguments}` and the agent reading
+the output makes that exact call.
 
 A standalone thread does not wake anyone when it ends, so whoever waits on it is told by a message: workers and
 the intake reviewer message the manager thread, reviewers message their worker thread. A thread that stops
@@ -10,7 +12,7 @@ without sending one is found by `mm sync`.
 """
 import json
 
-from . import clock
+from . import clock, t3
 from .fsio import read_text, write_atomic
 from .out import UsageError, emit
 
@@ -63,6 +65,22 @@ def send_request(who, thread, message):
 
 def line(kind, who, request):
     emit(kind, f"{who} {json.dumps(request, ensure_ascii=False)}")
+
+
+def deliver(ctx, who, thread, message, tag=None):
+    """Send `message` to a thread. True = mm sent it. False = it printed a `SEND <who>` line the agent has to
+    make (`tag` names its clientRequestId when `who` is not unique enough)."""
+    if not ctx.dry:
+        try:
+            t3.send(thread, message)
+            emit("OK", f"{who} message sent to thread {thread} (t3 CLI)")
+            return True
+        except t3.Failed as e:
+            if not e.missing:
+                note = " It may have arrived anyway: t3_thread_read that thread before sending." if e.maybe_done else ""
+                emit("WARN", f"t3 CLI could not send: {e}.{note}")
+    line("SEND", who, send_request(tag or who, thread, message))
+    return False
 
 
 def notify_call(who, thread, message):

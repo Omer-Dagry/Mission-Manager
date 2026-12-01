@@ -12,7 +12,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `ignoreOverlap` | `true` = run lanes with overlapping areas anyway (expect conflicts) |
 | `worktreeRoot` | folder for lane worktrees (relative = from the repo root) |
 | `envFiles` | untracked files copied into each new worktree (never read) |
-| `tools` | full paths for `gh`, `acli`, `bash`; `null` = on PATH. For `bash` on Windows, `null` = the one that ships with git (never the WSL launcher) |
+| `tools` | full paths for `gh`, `acli`, `bash`, `t3`; `null` = on PATH (`t3`: then the desktop app's `~/.t3/bin`). For `bash` on Windows, `null` = the one that ships with git (never the WSL launcher) |
 | `providers` | providers the user chose, by `providerInstanceId`. Asked on every new run; this is the last answer. Every `models.*` and `review.levels.*` entry must use one of them |
 | `models.tiers.<name>` | `{provider, model, options}` for each worker tier; values from `orchestrator_capabilities` (`provider` = `providerInstanceId`) |
 | `models.default`, `models.tierGuide` | tier used when unspecified; one line per tier on what it is for |
@@ -111,7 +111,7 @@ Global: `--dry-run`, `--repo <path>`. Exit `0` ok, `1` handled failure, `2` bad 
 | Init / append | `mm init --plan f` · `mm add --plan f` |
 | Managing thread | `mm manager [--thread id]` |
 | A worker reported, or its thread failed | `mm done KEY [--error "…"]` |
-| Find stopped threads | `mm sync` → `mm sync threadId=status …` |
+| Find stopped threads | `mm sync` (looks statuses up and continues what it can) → `mm sync threadId=status …` only for `CHECK` lines |
 | One full pass | `mm tick [--no-dispatch]` |
 | Overview | `mm status` |
 | Piecewise | `mm scrub` · `mm ingest` · `mm next` · `mm dispatch K [--branch b] [--force]` |
@@ -134,14 +134,14 @@ Run inside the lane worktree (refused elsewhere). Full call is in the worker pro
 | Tests | `mm test K [--baseline\|--compare] [--emulator\|--no-emulator] [--timeout-min N] [--no-isolate] [-- cmd]` → `PASS` / `FAIL` / `TIMEOUT` / `BASELINE …` / `QUEUED` / `LOCK` |
 | Emulator | `mm emulator ensure [--key K]` |
 | Rebase | `mm rebase K [--reason …] [--no-push]` → rebase, resolver, analyze, tests vs baseline; PR open and head moved → force-with-lease push, comment, new review request. `ESCALATE` on an unresolved conflict |
-| Open PR | `mm pr K --title … (--body … \| --body-file f) --tests "…" [--level L]` → push, PR, tests comment, ticket to review, `LAUNCH REVIEW` |
-| Ask for review | `mm review request K [N] [--level L] [--new-reviewer]` → `LAUNCH REVIEW {json}`, or `SEND REVIEW {json}` to the same reviewer · `mm review record K --thread t` after a launch |
+| Open PR | `mm pr K --title … (--body … \| --body-file f) --tests "…" [--level L]` → push, PR, tests comment, ticket to review, review request |
+| Ask for review | `mm review request K [N] [--level L] [--new-reviewer]` → launches the reviewer or messages the same one; else `LAUNCH REVIEW {json}` / `SEND REVIEW {json}` + `mm review record K --thread t` after a launch |
 | Judge PR | `mm review check K` → `APPROVED` / `CHANGES` + `THREAD …` / `CONFLICT` / `PENDING` / `BLOCKED` / `RETURNED` / `OVER` / `MERGED` / `NONE` |
 | Reply / comment | `mm review reply K <thread>... --fixed "t" \| --declined "t" \| --batch f.json` · `mm review comment K "text"` |
 | Merge | `mm review merge K [--summary … --areas … --tests … --notes …]` (refuses unless `APPROVED` and the PR head is proven) |
 | Translation conflict | `mm l10n-resolve K` (only with `conflictResolver: "flutter-l10n"`) |
 | Push mode | `mm push K` (refuses unless HEAD is proven) |
-| Report | `mm report K --status merged\|failed\|needs_decision\|partial\|awaiting_tests --summary … --areas a,b --tests … [--notes …] [--question …]` → writes the report, prints `SEND MANAGER {json}` |
+| Report | `mm report K --status merged\|failed\|needs_decision\|partial\|awaiting_tests --summary … --areas a,b --tests … [--notes …] [--question …]` → writes the report and messages the manager (else prints `SEND MANAGER {json}`) |
 | Heartbeat | automatic (`mm hb K <phase> [pr]` as a fallback) |
 
 ## Delivery gate
@@ -152,8 +152,11 @@ Required by `mm push`, `mm review merge` (the PR head, pinned with `--match-head
 ## Threads
 Every worker, reviewer and intake reviewer is a top-level t3code thread (`t3_thread_launch`), never a delegated subagent. Workers bind to their lane worktree (`existing_worktree`). A top-level thread wakes nobody when it ends, so:
 - workers and the intake reviewer message the manager thread; reviewers message their worker thread;
-- the scheduled check-in runs `mm sync`, which takes `threadId=status` from `t3_thread_list` and finds stopped ones. Active: `preparing queued starting running waiting`. Stopped: `idle completed interrupted failed cancelled rolled_back`. A worker is fine while its reviewer is active. After 3 stops in a row it asks the user.
-A stopped thread is continued with a message (`mm resume`, or the `SEND` from `mm sync`) and keeps its context.
+- the scheduled check-in runs `mm sync`, which looks the statuses up (or takes `threadId=status` pairs) and finds stopped ones. Active: `preparing queued starting running waiting`. Stopped: `idle completed interrupted failed cancelled rolled_back`. A worker is fine while its reviewer is active. After 3 stops in a row it asks the user.
+A stopped thread is continued with a message (`mm resume`, or `mm sync` itself) and keeps its context.
+
+### t3code CLI
+`mm` runs `t3 thread send`, `t3 thread show` and, for `review.isolation: "worktree"`, `t3 thread start --worktree origin/<base> --branch mm/review-…` (after `git fetch`). The CLI signs in to the running t3code server; no model is involved. Message text goes on stdin, and any other argument containing shell characters is refused (on Windows the CLI is a batch file). It cannot start a thread in an existing folder, so the other launches stay `LAUNCH` lines. Failure → `WARN` plus the `LAUNCH`/`SEND` line. A timeout may mean it worked: a send says to read the thread first, and a reviewer launch asks to look for the thread by title instead of printing a second launch. `--dry-run` never calls it.
 
 ## Review verdict
 All of: a PR comment or `COMMENTED` review body newer than the review request, not starting with `selfTag`, whose first line is exactly `Approved <sha>` (case-sensitive, 7+ hex) matching the current head; zero unresolved threads; checks green or none. A changed head voids an approval.

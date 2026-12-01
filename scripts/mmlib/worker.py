@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import clock, emulator, heartbeat, jira, proof, run, threads
+from . import clock, emulator, heartbeat, jira, proof, run, t3, threads
 from . import config as C
 from . import state as S
 from .fsio import dump_json, load_json, read_text, write_atomic
@@ -885,23 +885,54 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
     save_review(ctx, key, rv)
     write_hb(ctx, key, "in_review", int(pr))
     emit("OK", f"review round {number} requested pr={pr} sha={sha[:7]} level={level}")
+    wait = f"end your turn; the reviewer messages you when done: mm review check {key}"
     if reuse:
-        threads.line("SEND", "REVIEW", threads.send_request(
-            f"{key}-review-{number}", reuse, NEXT_ROUND.format(number=number, pr=int(pr), prompt=fwd(path))))
-        emit("NEXT", f"call t3_thread_send with exactly that JSON, then end your turn; the reviewer messages you when "
-                     f"done: mm review check {key} (send failed: mm review request {key} --new-reviewer)")
+        if threads.deliver(ctx, "REVIEW", reuse, NEXT_ROUND.format(number=number, pr=int(pr), prompt=fwd(path)),
+                           tag=f"{key}-review-{number}"):
+            emit("NEXT", f"{wait} (the reviewer thread is gone: mm review request {key} --new-reviewer)")
+        else:
+            emit("NEXT", f"call t3_thread_send with exactly that JSON, then {wait} "
+                         f"(send failed: mm review request {key} --new-reviewer)")
         return True
+    title = f"mm review #{int(pr)} {key}"
+    task = REVIEW_TASK.format(pr=int(pr), prompt=fwd(path))
     if review["isolation"] == "worktree":
-        workspace = {"type": "worktree", "baseRef": m.get("base") or st["config"]["baseBranch"], "startFromOrigin": True,
+        base = m.get("base") or st["config"]["baseBranch"]
+        workspace = {"type": "worktree", "baseRef": base, "startFromOrigin": True,
                      "branch": f"mm/review-{key}-{number}-{clock.stamp()}".lower()}
+        if not ctx.dry:
+            try:
+                thread = start_reviewer(ctx, title, task, review["levels"][level], base, workspace["branch"])
+            except t3.Failed as e:
+                if e.maybe_done:
+                    emit("WARN", f"t3 CLI gave no clear answer: {e}. The reviewer may exist: t3_thread_list "
+                                 f"titleContains \"{title}\": found → mm review record {key} --thread <id>, then "
+                                 f"{wait}; none → mm review request {key}")
+                    return True
+                if not e.missing:
+                    emit("WARN", f"t3 CLI could not launch the reviewer: {e}")
+            else:
+                rv["reviewer"]["thread"] = thread
+                save_review(ctx, key, rv)
+                emit("OK", f"reviewer thread {thread} launched and recorded (t3 CLI)")
+                emit("NEXT", wait)
+                return True
     else:
         workspace = {"type": "root"}
     threads.line("LAUNCH", "REVIEW", threads.launch_request(
-        f"{key}-review-{number}", f"mm review #{int(pr)} {key}", review["levels"][level], workspace,
-        REVIEW_TASK.format(pr=int(pr), prompt=fwd(path))))
+        f"{key}-review-{number}", title, review["levels"][level], workspace, task))
     emit("NEXT", f"call t3_thread_launch with exactly that JSON, then mm review record {key} --thread <threadId>, then "
                  f"end your turn; the reviewer messages you when done: mm review check {key}")
     return True
+
+
+def start_reviewer(ctx, title, task, spec, base, branch):
+    if not t3.find():
+        raise t3.Failed("no t3 CLI here", missing=True)
+    fetched = run.run(["git", "fetch", "origin", base], cwd=ctx.repo, timeout=300)  # the CLI does not fetch
+    if not fetched.ok:
+        raise t3.Failed(f"git fetch origin {base} failed")
+    return t3.start(fwd(Path(ctx.repo).resolve()), threads.ORIGIN + task, title, spec, f"origin/{base}", branch)
 
 
 def cmd_review_record(ctx, args):
@@ -1333,9 +1364,12 @@ def tell_manager(ctx, key, status):
     except UsageError as e:
         emit("WARN", f"{e}; the manager's next check-in will find your report → stop now")
         return
-    threads.line("SEND", "MANAGER", threads.send_request(
-        f"{key}-report", manager, f"Worker {key} wrote its report ({status}). Run: mm done {key}"))
-    emit("NEXT", "call t3_thread_send with exactly that JSON (this is how the manager learns you finished), then stop")
+    if threads.deliver(ctx, "MANAGER", manager, f"Worker {key} wrote its report ({status}). Run: mm done {key}",
+                       tag=f"{key}-report"):
+        emit("NEXT", "the manager knows you finished → stop now")
+    else:
+        emit("NEXT", "call t3_thread_send with exactly that JSON (this is how the manager learns you finished), "
+                     "then stop")
 
 
 def cmd_report(ctx, args):

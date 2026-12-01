@@ -31,7 +31,7 @@ def set_tools(tools):
 
 
 def set_runner(fn):
-    """fn(args: list[str], cwd) -> Result. None restores real subprocess calls."""
+    """fn(args: list[str], cwd[, input]) -> Result. None restores real subprocess calls."""
     global _runner
     _runner = fn
 
@@ -68,7 +68,8 @@ def tool(name):
 def run(args, cwd=None, timeout=120, input=None):
     args = [str(a) for a in args]
     if _runner is not None:
-        return _runner(args, str(cwd) if cwd else None)
+        where = str(cwd) if cwd else None
+        return _runner(args, where) if input is None else _runner(args, where, input)
     try:
         proc = subprocess.run(
             [tool(args[0]), *args[1:]], cwd=cwd, input=input, timeout=timeout,

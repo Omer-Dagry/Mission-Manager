@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mm  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from mmlib import clock, config as C, emulator, run  # noqa: E402
+from mmlib import clock, config as C, emulator, run, t3  # noqa: E402
 from mmlib.run import Result  # noqa: E402
 
 NOW = datetime(2026, 10, 19, 12, 0, 0, tzinfo=timezone.utc)
@@ -70,6 +70,7 @@ class FakeRunner:
 
     def __init__(self):
         self.calls = []
+        self.inputs = []  # (argv, stdin) per call, same order as calls
         self.rules = []
 
     def on(self, prefix, *responses):
@@ -77,8 +78,9 @@ class FakeRunner:
         self.rules.insert(0, (tuple(prefix), list(responses)))  # newest wins among equal prefixes
         self.rules.sort(key=lambda r: -len(r[0]))
 
-    def __call__(self, args, cwd):
+    def __call__(self, args, cwd, input=None):
         self.calls.append(args)
+        self.inputs.append((args, input))
         for prefix, responses in self.rules:
             if tuple(args[: len(prefix)]) == prefix:
                 resp = responses.pop(0) if len(responses) > 1 else responses[0]
@@ -106,6 +108,8 @@ class MMTest(unittest.TestCase):
         self.fake.on([adb, "-s"], Result(0, "1\n"))
         self._emu_patches = [mock.patch.object(emulator, "emulator_processes", return_value=[]),
                              mock.patch.object(emulator, "spawn_detached", side_effect=AssertionError("real boot"))]
+        # t3code: never the real CLI. Default = none, so mm prints the tool call (test_t3 turns it on).
+        self._emu_patches.append(mock.patch.object(t3, "find", return_value=None))
         for p in self._emu_patches:
             p.start()
         run.set_runner(self.fake)

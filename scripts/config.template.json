@@ -7,7 +7,7 @@
   "checkInMinutes": 15,
   "worktreeRoot": "",
   "envFiles": [],
-  "tools": {"gh": null, "acli": null, "bash": null},
+  "tools": {"gh": null, "acli": null, "bash": null, "t3": null},
 
   "providers": [],
   "models": {

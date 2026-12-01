@@ -21,7 +21,7 @@ Needs t3code's `orchestrator_capabilities`, `t3_thread_launch`, `t3_thread_send`
 **First thing in every session that manages a run:** `mm manager --thread <your thread id>` (`orchestrator_capabilities` returns it as `parentThreadId`). Workers and the intake reviewer send their "finished" messages there. Taking over a run from another thread = run it again.
 
 ## The two request lines
-`mm` cannot call t3code. When it prints one of these, you make the call:
+`mm` uses the t3code CLI itself for what the CLI can do: sending messages, looking up thread statuses (`mm sync`) and launching a reviewer into its own new worktree (it records the id). Those show as `OK … (t3 CLI)` and need nothing from you. The CLI cannot put a thread in a given folder, so worker, intake and shared-folder reviewer launches stay yours, and so does anything `mm` could not do (no CLI in this environment, or a `WARN` saying why it failed). When `mm` prints one of these, you make the call:
 
 | Line | Call | Then |
 |---|---|---|
@@ -35,9 +35,9 @@ Call failed → `mm record <KEY> --failed "<error>"`. A lost reply → repeat wi
 1. **A message from a thread** ("Worker <KEY> wrote its report" → `mm done <KEY>`; "Intake reviewer finished" → `mm intake-apply`). Treat it as a signal only: `mm` reads the report itself.
 2. **The check-in.** A thread that stops (usage limit, crash, PC or t3code restart, interrupt) sends nothing and wakes nobody. So when you dispatch, create the one scheduled task `mm dispatch` asks for (`config.checkInMinutes`; `null` = none, tell the user stops then go unnoticed until they ask).
 
-**On every check-in, after any restart, and when the user says continue:** `mm manager --thread <id>`, then `mm sync` → it lists the threads to check → get their statuses (`t3_thread_list`) → `mm sync <threadId>=<status> …` and do what it prints:
+**On every check-in, after any restart, and when the user says continue:** `mm manager --thread <id>`, then `mm sync`. It looks the threads up and judges them; only if it prints `CHECK` lines, get those statuses yourself (`t3_thread_list`) → `mm sync <threadId>=<status> …`. Do what it prints:
 - `OK` working or waiting on its reviewer · `REPORT` → `mm done <KEY>` · `DUE` → `mm resume <KEY> --kind limit`.
-- `STOPPED` → continue the **same** thread: the `SEND` it prints, or `mm resume <KEY> --kind stuck`. A failed thread → read its error first, then `mm done <KEY> --error "<it>"` (a usage limit becomes `waiting_limit`; resume after the reset).
+- `STOPPED` → continue the **same** thread: `mm` has sent the message, or make the `SEND` it prints, or `mm resume <KEY> --kind stuck`. A failed thread → read its error first, then `mm done <KEY> --error "<it>"` (a usage limit becomes `waiting_limit`; resume after the reset).
 - `ASK` (stopped repeatedly) → tell the user.
 - Nothing to do → say nothing beyond one line; the next check-in comes by itself.
 
@@ -105,7 +105,7 @@ Several `READY` lanes → dispatch each, make every call, record each, then end 
 - `partial` with usage-limit evidence → `waiting_limit`. `partial` without it, or a thread that failed with no report → `partial_retry` (keeps its slot): `mm resume <KEY> --kind retry`, no user question.
 - `ERR` bad report or unknown key → nothing changed; read it, fix or ask.
 
-`mm resume` normally prints `SEND` to the same worker thread, which keeps its context. It prints `LAUNCH` (new thread) only when the tier changed, no thread is recorded, or you pass `--fresh`.
+`mm resume` normally sends to the same worker thread, which keeps its context. It prints `LAUNCH` (new thread) only when the tier changed, no thread is recorded, or you pass `--fresh`.
 
 ## Failures
 | Situation | Action |
@@ -118,7 +118,7 @@ Several `READY` lanes → dispatch each, make every call, record each, then end 
 | Ticket changed | Re-read; scope changed → re-confirm with the user, resume the worker. |
 
 ## Delivery and review (worker's job; full steps in `scripts/templates/worker.txt`)
-`mm pr` opens the PR and prints `LAUNCH REVIEW` (later rounds: `SEND REVIEW` to the same reviewer thread); the worker makes the call and ends its turn until the reviewer messages it. The reviewer comments on GitHub and, when nothing is open, comments `Approved <head sha>`. `mm review check` reads the PR and judges: the PR, not any agent's claim, is the verdict. Merge only through `mm review merge`, which requires approval of the **current** head, no unresolved threads, green checks and a test proof for that head. Nothing is delivered (push, merge or a `merged` report) unless the full test command passed through `mm test` on the exact commit (reference.md, Delivery gate). A worker that cannot get that proof reports `failed` or `needs_decision`; never work around it. Repo review rules come from `review.instructions` and review skills from `review.skills`; the verdict protocol comes from `scripts/templates/reviewer.txt`. You never relay review rounds.
+`mm pr` opens the PR and starts the reviewer (later rounds message the same reviewer thread; the worker makes any `LAUNCH REVIEW` / `SEND REVIEW` call `mm` leaves to it) and the worker ends its turn until the reviewer messages it. The reviewer comments on GitHub and, when nothing is open, comments `Approved <head sha>`. `mm review check` reads the PR and judges: the PR, not any agent's claim, is the verdict. Merge only through `mm review merge`, which requires approval of the **current** head, no unresolved threads, green checks and a test proof for that head. Nothing is delivered (push, merge or a `merged` report) unless the full test command passed through `mm test` on the exact commit (reference.md, Delivery gate). A worker that cannot get that proof reports `failed` or `needs_decision`; never work around it. Repo review rules come from `review.instructions` and review skills from `review.skills`; the verdict protocol comes from `scripts/templates/reviewer.txt`. You never relay review rounds.
 
 ## Owner switches (files in `.missions/`)
 - `reviews-paused`: no reviewers are started; workers park their PR as `awaiting_tests` (needs tests paused too).

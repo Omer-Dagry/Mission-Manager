@@ -6,7 +6,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import clock, emulator, heartbeat, limits, reports, run, schedule, threads
+from . import clock, emulator, heartbeat, limits, reports, run, schedule, t3, threads
 from . import config as C
 from . import state as S
 from .fsio import FileLock, dump_json, load_json, move, read_text, write_atomic
@@ -996,10 +996,43 @@ def cmd_manager(ctx, args):
 STALL_LIMIT = 3
 
 
+def lane_threads(ctx, ln, key):
+    """(worker thread, reviewer thread being waited on) of the lane's current mission."""
+    worker = ln.get("worker") or {}
+    review = review_state(ctx, key)
+    return (worker.get("threadId") if worker.get("mission") == key else None,
+            (review.get("reviewer") or {}).get("thread") if review.get("awaiting") else None)
+
+
+def running_threads(ctx, st, pending):
+    """Every thread sync will have to judge."""
+    out = []
+    for ln in st.get("lanes", []):
+        key = ln.get("current")
+        m = S.mission(st, key) if key else None
+        if m and key not in pending and m.get("status") == "running":
+            wid, rid = lane_threads(ctx, ln, key)
+            out += [wid, rid] if wid else []
+    return [t for t in out if t]
+
+
+def look_up(ids):
+    """{thread: status} for every thread the t3 CLI can answer for."""
+    found = {}
+    for thread in ids:
+        try:
+            status = t3.status(thread)
+        except t3.Failed:
+            continue
+        if status in threads.ACTIVE + threads.STOPPED:
+            found[thread] = status
+    return found
+
+
 def cmd_sync(ctx, args):
-    """Find work that stopped without telling anyone. No arguments: list the threads to look up. With
-    `threadId=status` pairs (from t3_thread_list): print what to do for each running mission. Changes nothing
-    except a per-mission stall counter."""
+    """Find work that stopped without telling anyone. No arguments: mm looks the statuses up itself (t3 CLI) and
+    continues what it can; threads it cannot look up are listed for the agent. With `threadId=status` pairs (from
+    t3_thread_list): judge those. Changes nothing except a per-mission stall counter."""
     ctx.require_manager("sync")
     seen = {}
     for pair in args.pairs:
@@ -1009,7 +1042,10 @@ def cmd_sync(ctx, args):
                              f"{', '.join(threads.ACTIVE + threads.STOPPED)}")
         seen[thread] = status
     pending = {k for k, _ in pending_reports(ctx)}
+    if not args.pairs:  # before the lock: each lookup is a CLI call
+        seen = look_up(running_threads(ctx, S.load(ctx), pending))
     wanted = []
+    sends = []  # delivered after the lock is released
     with state_lock(ctx):
         st = S.load(ctx)
         for ln in st.get("lanes", []):
@@ -1027,15 +1063,12 @@ def cmd_sync(ctx, args):
                 continue
             if m.get("status") != "running":
                 continue
-            worker = ln.get("worker") or {}
-            wid = worker.get("threadId") if worker.get("mission") == key else None
-            review = review_state(ctx, key)
-            rid = (review.get("reviewer") or {}).get("thread") if review.get("awaiting") else None
+            wid, rid = lane_threads(ctx, ln, key)
             if not wid:
                 emit("STOPPED", f"{key} no worker thread recorded → t3_thread_list titleContains \"mm {ln['id']} {key}\": "
                                 f"found → mm record {key} --thread <id>; none → mm record {key} --failed \"launch lost\"")
                 continue
-            if not args.pairs:
+            if not args.pairs and any(t and t not in seen for t in (wid, rid)):
                 emit("CHECK", f"{key} worker={wid}" + (f" reviewer={rid}" if rid else ""))
                 wanted += [wid] + ([rid] if rid else [])
                 continue
@@ -1057,14 +1090,13 @@ def cmd_sync(ctx, args):
                             f"(t3_thread_read), tell the user why and ask how to continue")
             elif rid and seen[rid] in ("interrupted", "failed", "cancelled"):
                 emit("STOPPED", f"{key} reviewer {seen[rid]} → continue the SAME reviewer thread:")
-                threads.line("SEND", f"{key}-reviewer", threads.send_request(
-                    f"{key}-reviewer", rid, "Your review stopped before you finished (usage limit, restart or "
-                    "interrupt). Your context is intact: continue from where you stopped and finish the protocol, "
-                    "including the final message to the worker thread."))
+                sends.append((f"{key}-reviewer", rid, "Your review stopped before you finished (usage limit, restart "
+                              "or interrupt). Your context is intact: continue from where you stopped and finish the "
+                              "protocol, including the final message to the worker thread."))
             elif rid:
                 emit("STOPPED", f"{key} reviewer finished but the worker was not woken:")
-                threads.line("SEND", key, threads.send_request(
-                    key, wid, f"Your reviewer's turn ended. Run: MM review check {key} and continue your review loop."))
+                sends.append((key, wid, f"Your reviewer's turn ended. Run: MM review check {key} and continue your "
+                              "review loop."))
             elif seen[wid] == "failed":
                 emit("STOPPED", f"{key} worker failed → read its error (t3_thread_read), then "
                                 f"mm done {key} --error \"<error text>\"")
@@ -1072,6 +1104,8 @@ def cmd_sync(ctx, args):
                 emit("STOPPED", f"{key} worker {seen[wid]} without a report → mm resume {key} --kind stuck "
                                 f"(same thread, context kept)")
         S.save(ctx, st)
+    for who, thread, text in sends:
+        threads.deliver(ctx, who, thread, text)
     if wanted:
         emit("TODO", "look up each listed thread's status (t3_thread_list, or t3_thread_read), then: mm sync "
                      + " ".join(f"{t}=<status>" for t in wanted))

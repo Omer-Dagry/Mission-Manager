@@ -1,7 +1,8 @@
 """Dispatch commands: next, prompt, dispatch, resume.
 
-mm cannot call t3code. It prepares the worktree, prompt and state, then prints one request line the manager
-model executes (threads.py): `LAUNCH <KEY> {t3_thread_launch arguments}` or `SEND <KEY> {t3_thread_send arguments}`.
+A worker has to be launched into its lane worktree, which the t3code CLI cannot do: dispatch prepares the worktree,
+prompt and state, then prints `LAUNCH <KEY> {t3_thread_launch arguments}` for the manager model. Messages to a running
+worker are sent by mm itself, or printed as `SEND <KEY> {t3_thread_send arguments}` if it cannot (threads.py).
 """
 import os
 import re
@@ -193,9 +194,9 @@ def emit_launch(key, request):
                  f"(launch failed: mm record {key} --failed \"<error>\")")
 
 
-def emit_send(key, thread, text):
-    threads.line("SEND", key, threads.send_request(key, thread, text))
-    emit("TODO", f"call t3_thread_send with exactly that JSON (send failed: mm record {key} --failed \"<error>\")")
+def emit_send(ctx, key, thread, text):
+    if not threads.deliver(ctx, key, thread, text):
+        emit("TODO", f"call t3_thread_send with exactly that JSON (send failed: mm record {key} --failed \"<error>\")")
 
 
 def check_in_todo(cfg):
@@ -443,5 +444,5 @@ def cmd_resume(ctx, args):
     if fresh:
         emit_launch(key, request)
     else:
-        emit_send(key, thread, text)
+        emit_send(ctx, key, thread, text)
     return 0
