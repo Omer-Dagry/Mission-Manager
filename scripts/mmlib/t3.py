@@ -60,17 +60,28 @@ def send(thread, message):
     _call(["thread", "send", "--json", thread, "-"], message)
 
 
-def info(thread):
+def _info(data):
     """{status, run}. A thread whose turn ended but that still has background work (a long test run, a wait on
     another thread) wakes itself, so it counts as waiting. `run` changes every time the thread runs again."""
-    try:
-        data = _json(["thread", "show", "--json", "--messages", "0", thread])["thread"]
-        status = data["status"]
-    except (KeyError, TypeError):
-        raise Failed("t3 thread show: no status") from None
+    status = data["status"]
     if data.get("pendingBackgroundTasks") or data.get("blockedOnThreadWait"):
         status = "waiting"
     return {"status": status, "run": data.get("latestRunId")}
+
+
+def info(thread):
+    try:
+        return _info(_json(["thread", "show", "--json", "--messages", "0", thread])["thread"])
+    except (KeyError, TypeError):
+        raise Failed("t3 thread show: no status") from None
+
+
+def project_threads(project):
+    """{thread id: {status, run}} for every thread of the project at this path: one call, whatever their number."""
+    try:
+        return {data["threadId"]: _info(data) for data in _json(["thread", "list", "--json", "--project", project])}
+    except (KeyError, TypeError):
+        raise Failed("t3 thread list: unexpected output") from None
 
 
 def start(project, message, title, spec, base_ref, branch):

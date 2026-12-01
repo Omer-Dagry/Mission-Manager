@@ -4,7 +4,7 @@
   "delivery": "pr",
   "maxSessions": 3,
   "maxTests": null,
-  "checkInMinutes": 5,
+  "checkInSeconds": 30,
   "worktreeRoot": "",
   "envFiles": [],
   "tools": {"gh": null, "acli": null, "bash": null, "t3": null},

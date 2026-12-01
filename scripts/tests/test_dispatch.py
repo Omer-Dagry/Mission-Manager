@@ -51,7 +51,7 @@ class Dispatch(DispatchTest):
         self.assertIn("no delegate_task", req["message"])
         self.assertIn("a Mission Manager run that the user started", req["message"])  # honest provenance
         self.assertIn("rather than being typed by the user", req["message"])
-        self.assertIn("schedule_task, interval 300000 ms", out)
+        self.assertIn("schedule_task, interval 900000 ms", out)
         ln = self.state()["lanes"][0]
         self.assertEqual((ln["current"], ln["worker"]["mission"], ln["worker"]["threadId"]), ("A-1", "A-1", None))
         self.assertEqual((self.m("A-1")["status"], self.m("A-1")["branch"]), ("running", "feat/A-1-add-thing"))

@@ -933,6 +933,9 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
     return True
 
 
+CATALOG_CHARS = 90
+
+
 def skill_summary(path):
     """(name, description) from a SKILL.md's front matter; the folder name when it has none."""
     lines = read_text(path).lstrip("\ufeff").splitlines()
@@ -955,22 +958,31 @@ def skill_summary(path):
     return clean("name") or path.parent.name, clean("description")
 
 
+def blurb(about):
+    """Enough to tell whether a skill fits a change: the first sentence, cut at CATALOG_CHARS."""
+    return short(re.split(r"(?<=[.!?])\s+(?=[A-Z])", " ".join(about.split()))[0], CATALOG_CHARS)
+
+
 def skill_catalog(repo, skills, rules):
-    """One line per skill in review.skills.folders, first folder wins a name. Left out: the skills every review reads
-    anyway and the review rules file."""
+    """The skills in review.skills.folders: each folder named once, then one short line per skill directory. First
+    folder wins a name. Left out: the skills every review reads anyway and the review rules file."""
     fixed = [C.skill_path(repo, s).resolve() for s in skills["always"]]
     if rules:
         fixed.append((Path(repo) / rules).resolve())
     seen = {skill_summary(p)[0] for p in fixed if p.name == "SKILL.md" and p.is_file()}
     out = []
     for folder in skills["folders"]:
-        for path in sorted(C.skill_path(repo, folder).glob("*/SKILL.md")):
+        root = C.skill_path(repo, folder)
+        found = []
+        for path in sorted(root.glob("*/SKILL.md")):
             name, about = skill_summary(path)
             if name in seen or path.resolve() in fixed:
                 continue
             seen.add(name)
-            out.append(f"- {name}: {short(about, 220)} [{fwd(path.resolve())}]")
-    return "\n".join(out) + "\n" if out else ""
+            found.append(f"- {path.parent.name}: {blurb(about)}")
+        if found:
+            out += ["", f"In {fwd(root.resolve())}:", *found]
+    return "\n".join(["A skill's file is <folder>/<name>/SKILL.md.", *out]) + "\n" if out else ""
 
 
 def start_reviewer(ctx, title, task, spec, base, branch):

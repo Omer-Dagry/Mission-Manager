@@ -431,10 +431,10 @@ class Providers(MMTest):
         self.assertEqual(self.config()["review"]["levels"]["deep"]["provider"], "other")
 
     def test_check_in_minutes_validated(self):
-        for bad in (0, -1, "15", True):
-            self.write_config(base_config(checkInMinutes=bad))
-            self.assertIn("checkInMinutes must be null", self.mm("config-check")[1], bad)
-        self.write_config(base_config(checkInMinutes=None))
+        for bad in (0, -1, 5, "30", True):
+            self.write_config(base_config(checkInSeconds=bad))
+            self.assertIn("checkInSeconds must be null", self.mm("config-check")[1], bad)
+        self.write_config(base_config(checkInSeconds=None))
         self.assertEqual(self.mm("config-check")[0], 0)
 
     def test_empty_choice_is_invalid(self):

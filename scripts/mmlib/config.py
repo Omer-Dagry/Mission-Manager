@@ -110,8 +110,8 @@ def validate(cfg, repo=None):
         errs.append("delivery must be pr | push")
     if not whole(cfg["maxSessions"]):
         errs.append("maxSessions must be a whole number >= 1")
-    if cfg["checkInMinutes"] is not None and not whole(cfg["checkInMinutes"]):
-        errs.append("checkInMinutes must be null (no check-in) or a whole number >= 1")
+    if cfg["checkInSeconds"] is not None and not (whole(cfg["checkInSeconds"]) and cfg["checkInSeconds"] >= 10):
+        errs.append("checkInSeconds must be null (no check-in) or a whole number >= 10")
     if cfg["maxTests"] is not None and not whole(cfg["maxTests"]):
         errs.append("maxTests must be null (unlimited) or a whole number >= 1")
     if not isinstance(cfg["envFiles"], list) or not isinstance(cfg["workerInstructions"], list):

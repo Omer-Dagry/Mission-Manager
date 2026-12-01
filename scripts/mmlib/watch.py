@@ -26,6 +26,9 @@ BEAT_SEC = 30
 DEAD_AFTER_SEC = 600  # no beat for this long = not running (one look can take a while)
 TELL_LIMIT = 3
 REMIND_MIN = 60
+HEALTHY_MIN = 10  # healthy this long on end: earlier stops are no longer "in a row" with later ones
+DEFAULT_SEC = 30
+FALLBACK_MIN = 15  # the scheduled-task fallback wakes a model on every run, so it never uses checkInSeconds
 LIVE = ("running", "waiting_limit")  # a mission that can stop, or become due, without anyone telling the manager
 NEWS = ("REPORT", "DUE", "STOPPED")
 MESSAGE = ("mm watch, the automatic check that runs without a model, found work that needs you (`mm sync` is not "
@@ -36,9 +39,9 @@ def log(text):
     print(f"{clock.iso()} {text}", flush=True)
 
 
-def scheduled_check_in_todo(minutes):
+def scheduled_check_in_todo():
     emit("TODO", f"keep ONE check-in scheduled for this run (list_scheduled_tasks first): schedule_task, interval "
-                 f"{minutes * 60000} ms, bindToCurrentThread true, title \"mm check-in\", prompt "
+                 f"{FALLBACK_MIN * 60000} ms, bindToCurrentThread true, title \"mm check-in\", prompt "
                  f"\"mm check-in: run mm sync and follow its output.\"")
 
 
@@ -53,6 +56,22 @@ def anything_live(ctx):
 
 # ---------- one look ----------
 
+def stop_counters(st):
+    return {m["id"]: (m.get("stalls"), m.get("healthySince")) for m in st.get("missions", [])}
+
+
+def healthy(mission, now):
+    """A look that found the mission working. Only a spell of them ends a run of stops: one brief run is no proof."""
+    if not mission.get("stalls"):
+        mission.pop("healthySince", None)
+        return
+    since = clock.parse_iso(mission.get("healthySince"))
+    if not since:
+        mission["healthySince"] = clock.iso()
+    elif (now - since).total_seconds() >= HEALTHY_MIN * 60:
+        del mission["stalls"], mission["healthySince"]
+
+
 def signature(finding, info, mission):
     runs = " ".join(f"{t}@{info[t]['run']}:{info[t]['status']}" for t in finding["threads"] if t in info)
     return f"{finding['kind']} {finding['key']} {runs} {(mission or {}).get('resumeAt') or ''}".strip()
@@ -64,33 +83,33 @@ def tick(ctx):
     if not anything_live(ctx):
         return None
     cfg = C.load(ctx)
-    interval = (cfg.get("checkInMinutes") or 5) * 60
+    interval = cfg.get("checkInSeconds") or DEFAULT_SEC
     memory_path = ctx.p("watch-memory.json")
     memory = load_json(memory_path) if memory_path.exists() else {}
     sighted, told = set(memory.get("sighted", [])), dict(memory.get("told", {}))
     pending = {k for k, _ in M.pending_reports(ctx)}
-    info = M.look_up(M.running_threads(ctx, S.load(ctx), pending))  # before the lock: each lookup is a CLI call
-    seen = {t: i["status"] for t, i in info.items()}
-
     manager_thread = threads.manager_id(ctx)
-    try:
-        manager_busy = t3.info(manager_thread)["status"] in threads.ACTIVE
-    except t3.Failed as e:
-        log(f"manager thread unreadable: {e}")
-        manager_busy = True
+    wanted = M.running_threads(ctx, S.load(ctx), pending)
+    info = M.look_up(ctx, [*wanted, manager_thread])  # before the lock: CLI calls
+    seen = {t: i["status"] for t, i in info.items()}
+    if manager_thread not in info:
+        log(f"manager thread unreadable: {manager_thread}")
+    manager_busy = seen.get(manager_thread) not in threads.STOPPED
 
     now = clock.now()
     current, unknown, act = {}, set(), []
     with M.state_lock(ctx):
         st = S.load(ctx)
+        counters = stop_counters(st)
         for finding in M.judge(ctx, st, pending, seen, listed=True):
             mission = S.mission(st, finding["key"])
             if finding["kind"] == "CHECK":
                 unknown.add(finding["key"])
             if finding["kind"] == "OK":
-                mission.pop("stalls", None)  # working again: earlier stops are not "in a row" with later ones
+                healthy(mission, now)
             if finding["kind"] not in NEWS:
                 continue
+            mission.pop("healthySince", None)
             mark = signature(finding, info, mission)
             current[mark] = finding
             if mark not in sighted:
@@ -106,7 +125,8 @@ def tick(ctx):
                     mission["stalls"] -= 1
                     continue
             act.append((mark, finding))
-        S.save(ctx, st)
+        if stop_counters(st) != counters:  # a healthy look writes nothing
+            S.save(ctx, st)
 
     def delivered(thread, text, marks):
         try:
@@ -128,7 +148,9 @@ def tick(ctx):
         delivered(manager_thread, MESSAGE + lines, [mark for mark, _ in for_manager])
 
     told = {mark: v for mark, v in told.items() if mark in current or mark.split()[1] in unknown}
-    dump_json(memory_path, {"sighted": sorted(current), "told": told})
+    updated = {"sighted": sorted(current), "told": told}
+    if updated != memory:
+        dump_json(memory_path, updated)
     fresh = any(mark not in sighted for mark in current)
     return min(CONFIRM_SEC, interval) if fresh else interval
 
@@ -187,11 +209,11 @@ def ensure(ctx):
     if ctx.dry:
         return
     try:
-        minutes = C.load(ctx).get("checkInMinutes")
-        if not minutes or not anything_live(ctx):
+        seconds = C.load(ctx).get("checkInSeconds")
+        if not seconds or not anything_live(ctx):
             return
         if not t3.find():
-            scheduled_check_in_todo(minutes)
+            scheduled_check_in_todo()
             return
         with watch_lock(ctx):
             if alive(record(ctx)):
@@ -206,11 +228,11 @@ def ensure(ctx):
             except (MMError, OSError):
                 record_path(ctx).unlink(missing_ok=True)
                 raise
-        emit("OK", f"watcher started: checks the threads every {minutes}m without a model, messages you only when "
+        emit("OK", f"watcher started: checks the threads every {seconds}s without a model, messages you only when "
                    f"needed (log .missions/logs/watch.log)")
     except (MMError, OSError) as e:
         emit("WARN", f"watcher not started: {e}")
-        scheduled_check_in_todo(C.load(ctx).get("checkInMinutes") or 15)
+        scheduled_check_in_todo()
 
 
 def stop(ctx):

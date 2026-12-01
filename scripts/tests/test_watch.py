@@ -5,7 +5,7 @@ from datetime import timedelta
 from unittest import mock
 
 from helpers import NOW, MMTest, lane, mission, state
-from mmlib import clock, emulator, paths, t3, watch
+from mmlib import clock, config as C, emulator, paths, t3, watch
 from mmlib.run import Result
 
 CLI = "t3-cli"
@@ -27,7 +27,7 @@ class WatchTest(MMTest):
 
     def setup_run(self, status="running", reviewer=None, **config):
         wt = self.worktree("L1")
-        config.setdefault("checkInMinutes", 5)
+        config.setdefault("checkInSeconds", 300)
         self.write_state(state([mission("A-1", "L1", status)], [lane("L1", ["A-1"], "A-1", wt, "th1")], **config))
         if reviewer:
             self.p("status", "A-1.review.json").write_text(json.dumps(
@@ -97,15 +97,47 @@ class Tick(WatchTest):
             self.twice()
         self.assertIn("stopped 4 times in a row", self.sent[-1][1])
 
-    def test_stops_with_healthy_spells_between_are_not_in_a_row(self):
+    def stop_work_cycles(self, healthy_minutes):
         for run in range(1, 6):
             self.threads["th1"] = {"status": "interrupted", "latestRunId": f"run:{run}"}
             self.twice()
             self.threads["th1"] = {"status": "running", "latestRunId": f"run:{run}b"}
-            self.later(minutes=5)
-            self.tick()
+            for _ in range(healthy_minutes + 1):
+                self.later(minutes=1)
+                self.tick()
+        return " ".join(text for _, text in self.sent)
+
+    def test_stops_with_long_healthy_spells_between_are_not_in_a_row(self):
+        self.assertNotIn("in a row", self.stop_work_cycles(healthy_minutes=watch.HEALTHY_MIN))
         self.assertEqual(len(self.sent), 5)
-        self.assertNotIn("in a row", " ".join(text for _, text in self.sent))
+
+    def test_a_thread_that_only_runs_briefly_between_stops_still_ends_in_a_question(self):
+        """With short intervals the watcher sees every brief run: that alone is not progress."""
+        self.assertIn("stopped 4 times in a row", self.stop_work_cycles(healthy_minutes=2))
+
+    def test_a_healthy_look_changes_no_state(self):
+        before = self.p("state.json").stat().st_mtime_ns
+        self.twice()
+        self.assertEqual(self.p("state.json").stat().st_mtime_ns, before)
+
+    def test_one_list_call_covers_every_thread_of_the_project(self):
+        self.setup_run(reviewer="running")
+        listed = [{"threadId": t, "status": "running", "latestRunId": "run:1", "pendingBackgroundTasks": []}
+                  for t in ("th1", "rev-1")]
+        self.fake.on([CLI, "thread", "list"], Result(0, json.dumps(listed)))
+        self.tick()
+        self.assertEqual(len(self.fake.called(CLI, "thread", "list")), 1)
+        self.assertEqual([c[-1] for c in self.fake.called(CLI, "thread", "show")], ["mgr-1"])  # not in that project
+
+    def test_looks_every_30_seconds_by_default(self):
+        self.setup_run(checkInSeconds=C.template()["checkInSeconds"])
+        self.assertEqual(self.tick(), 30)
+
+    def test_a_listed_thread_with_background_work_has_not_stopped(self):
+        self.fake.on([CLI, "thread", "list"], Result(0, json.dumps(
+            [{"threadId": "th1", "status": "completed", "pendingBackgroundTasks": [{"id": "tests"}]}])))
+        self.twice()
+        self.assertEqual(self.sent, [])
 
     def test_a_busy_manager_is_not_interrupted(self):
         self.threads.update({"th1": {"status": "failed"}, "mgr-1": {"status": "running"}})
@@ -199,7 +231,7 @@ class Lifetime(WatchTest):
         self.assertEqual(self.spawn.call_count, 2)
 
     def test_none_when_turned_off_or_when_nothing_runs(self):
-        self.setup_run(checkInMinutes=None)
+        self.setup_run(checkInSeconds=None)
         self.ensure()
         self.setup_run(status="needs_decision")
         self.ensure()
@@ -208,7 +240,7 @@ class Lifetime(WatchTest):
     def test_without_the_cli_the_scheduled_check_in_is_asked_for(self):
         with mock.patch.object(t3, "find", return_value=None):
             out = self.ensure()
-        self.assertIn("schedule_task", out)
+        self.assertIn("schedule_task, interval 900000 ms", out)  # every run wakes a model: never the 30s
         self.spawn.assert_not_called()
 
     def test_sync_restarts_it(self):

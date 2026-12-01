@@ -471,10 +471,10 @@ class Request(WorkerTest):
 
     def test_skills_in_the_repo_folders_are_listed_for_the_reviewer(self):
         """A reviewer worktree has none of them when the folders are not tracked in git."""
-        tf = self.skill(".a/skills", "terraform-test", "name: terraform-test\ndescription: Write Terraform tests.")
-        pg = self.skill(".a/skills", "pg", "name: postgres-tables\ndescription: >-\n  Design a Postgres\n  schema.\nversion: 1")
-        other = self.skill(".b/skills", "terraform-test", "name: terraform-test\ndescription: older copy")
-        only_b = self.skill(".b/skills", "slides", 'name: slides\ndescription: "Make slides"')
+        self.skill(".a/skills", "terraform-test", "name: terraform-test\ndescription: Write Terraform tests.")
+        self.skill(".a/skills", "pg", "name: postgres-tables\ndescription: >-\n  Design a Postgres\n  schema.\nversion: 1")
+        self.skill(".b/skills", "terraform-test", "name: terraform-test\ndescription: older copy")
+        self.skill(".b/skills", "slides", 'name: slides\ndescription: "Make slides"')
         self.skill(".a/skills", "code-review", "name: code-review\ndescription: already always read")
         self.skill(".b/skills", "triage", "name: triage\ndescription: the review rules file")
         prompt = self.review_prompt(instructions=".b/skills/triage/SKILL.md", skills={
@@ -482,12 +482,23 @@ class Request(WorkerTest):
         catalog_path = self.p("prompts", "skill-catalog.md")
         self.assertIn(catalog_path.resolve().as_posix(), prompt)
         catalog = catalog_path.read_text(encoding="utf-8")
-        self.assertIn(f"- terraform-test: Write Terraform tests. [{tf}]", catalog)
-        self.assertIn(f"- postgres-tables: Design a Postgres schema. [{pg}]", catalog)
-        self.assertIn(f"- slides: Make slides [{only_b}]", catalog)
-        self.assertNotIn(other, catalog)  # same name: the first folder wins
+        a, b = ((self.repo / f).resolve().as_posix() for f in (".a/skills", ".b/skills"))
+        # each folder is named once; a line is the skill's directory and the first sentence about it
+        self.assertEqual(catalog.count(a), 1)
+        self.assertEqual(catalog.split(f"In {b}:")[0].split(f"In {a}:")[1].split(),
+                         "- pg: Design a Postgres schema. - terraform-test: Write Terraform tests.".split())
+        self.assertEqual(catalog.split(f"In {b}:")[1].split(), "- slides: Make slides".split())
+        self.assertNotIn("older copy", catalog)  # same name: the first folder wins
         self.assertNotIn("already always read", catalog)
         self.assertNotIn("the review rules file", catalog)
+
+    def test_a_long_description_is_cut_to_its_first_sentence_or_90_characters(self):
+        self.skill(".a/skills", "two", "name: two\ndescription: Short first sentence. Then much more detail here.")
+        self.skill(".a/skills", "run", "name: run\ndescription: " + "word " * 60)
+        self.review_prompt(skills={"always": [], "folders": [".a/skills"], "auto": True})
+        lines = self.p("prompts", "skill-catalog.md").read_text(encoding="utf-8").splitlines()
+        self.assertIn("- two: Short first sentence.", lines)
+        self.assertLessEqual(len(next(l for l in lines if l.startswith("- run: "))), len("- run: ") + 90)
 
     def test_no_catalog_without_auto(self):
         self.skill(".a/skills", "x", "name: x\ndescription: y")

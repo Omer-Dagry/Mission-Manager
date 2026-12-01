@@ -1018,12 +1018,19 @@ def running_threads(ctx, st, pending):
     return [t for t in out if t]
 
 
-def look_up(ids):
-    """{thread: {status, run}} for every thread the t3 CLI can answer for."""
+def look_up(ctx, ids):
+    """{thread: {status, run}} for every thread the t3 CLI can answer for. One list of the repo's project covers
+    them; only a thread outside it (another project) costs a call of its own."""
+    if not ids:
+        return {}
+    try:
+        listed = t3.project_threads(Path(ctx.repo).resolve().as_posix())
+    except t3.Failed:
+        listed = {}
     found = {}
     for thread in ids:
         try:
-            info = t3.info(thread)
+            info = listed.get(thread) or t3.info(thread)
         except t3.Failed:
             continue
         if info["status"] in threads.ACTIVE + threads.STOPPED:
@@ -1116,7 +1123,7 @@ def cmd_sync(ctx, args):
         seen[thread] = status
     pending = {k for k, _ in pending_reports(ctx)}
     if not args.pairs:  # before the lock: each lookup is a CLI call
-        found = look_up(running_threads(ctx, S.load(ctx), pending))
+        found = look_up(ctx, running_threads(ctx, S.load(ctx), pending))
         seen = {thread: info["status"] for thread, info in found.items()}
     wanted = []
     sends = []  # delivered after the lock is released
