@@ -17,6 +17,17 @@ EMULATOR_KEYS = ("avd", "serial", "androidSdk", "headless", "memoryMb", "noSnaps
 JIRA_KEYS = ("siteUrl", "jql", "label", "doneOnMerge", "statuses")
 
 
+def home():
+    """Where everything mm creates outside a repo lives, one folder per project below it: lane worktrees,
+    test-isolation folders and the like. $MM_HOME, else <system drive>/mission-manager (Windows) or
+    ~/mission-manager. Never a temp folder: cleaners empty those."""
+    if os.environ.get("MM_HOME"):
+        return Path(os.environ["MM_HOME"])
+    if os.name == "nt":
+        return Path(os.environ.get("SystemDrive", "C:") + "/") / "mission-manager"
+    return Path.home() / "mission-manager"
+
+
 def path(ctx):
     return ctx.p("config.json")
 

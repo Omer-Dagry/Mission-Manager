@@ -4,6 +4,7 @@ import contextlib
 import json
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from . import clock, emulator, heartbeat, limits, reports, run, schedule, t3, threads, watch
@@ -1367,15 +1368,40 @@ def cmd_config_init(ctx, args):
     ctx.missions.mkdir(parents=True, exist_ok=True)
     add_exclude(ctx)
     cfg = C.template()
-    cfg["worktreeRoot"] = fwd(ctx.repo.parent / f"{ctx.repo.name}-worktrees")
+    cfg["worktreeRoot"] = fwd(C.home() / ctx.repo.name / "worktrees")
     ctx.act("write config.json", C.save, ctx, cfg)
     emit("OK", f"template written: {fwd(C.path(ctx))}")
     emit("TODO", "fill it with the user (reference.md, Config), then mm config-check")
     return 0
 
 
+def temp_folder_warnings(cfg, repo):
+    """Folders a temp cleaner may empty. Only a warning: a one-off test may use them on purpose."""
+    temp = Path(tempfile.gettempdir()).resolve()
+    asked = [("worktreeRoot", cfg.get("worktreeRoot")),
+             *[(f"testIsolation.env.{k}", v) for k, v in ((cfg.get("testIsolation") or {}).get("env") or {}).items()],
+             ("testIsolation.sweepDir", (cfg.get("testIsolation") or {}).get("sweepDir"))]
+    out = []
+    for name, value in asked:
+        if not isinstance(value, str) or not value:
+            continue
+        folder = Path(value)
+        folder = (folder if folder.is_absolute() else Path(repo) / folder)
+        try:
+            inside = temp in (folder.resolve(), *folder.resolve().parents)
+        except OSError:
+            continue
+        if inside:
+            out.append(f"{name} is inside the system temp folder ({temp}): a temp cleaner can empty it mid-run → "
+                       f"use a folder under {C.home().as_posix()}/{Path(repo).name}/")
+    return out
+
+
 def cmd_config_check(ctx, args):
-    errs = C.validate(C.load(ctx), ctx.repo)
+    cfg = C.load(ctx)
+    for warning in temp_folder_warnings(cfg, ctx.repo):
+        emit("WARN", warning)
+    errs = C.validate(cfg, ctx.repo)
     if not errs:
         emit("OK", "config.json valid")
         return 0

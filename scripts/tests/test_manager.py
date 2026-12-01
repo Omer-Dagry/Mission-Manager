@@ -2,10 +2,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import MERGED_REPORT, MMTest, base_config, lane, mission, state
+from mmlib import config as C
 from mmlib import reports, schedule
 from mmlib import state as S
 from mmlib.run import Result
@@ -381,6 +384,28 @@ class InitSetConfigGuard(MMTest):
 
 
 class ConfigCommands(MMTest):
+    def init(self):
+        self.fake.on(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], Result(0, str(self.repo / ".git") + "\n"))
+        (self.repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.mm("config-init")[0], 0)
+        return self.config()
+
+    def test_init_puts_lane_folders_under_one_home_per_project(self):
+        with mock.patch.dict(os.environ, {"MM_HOME": "X:/mission-manager"}):
+            self.assertEqual(self.init()["worktreeRoot"], "X:/mission-manager/repo/worktrees")
+
+    def test_the_default_home_is_a_mission_manager_folder_on_the_system_drive(self):
+        with mock.patch.dict(os.environ, {"SystemDrive": "Q:"}), mock.patch.object(os, "name", "nt"), \
+                mock.patch.dict(os.environ, {"MM_HOME": ""}):
+            self.assertEqual(C.home().as_posix(), "Q:/mission-manager")
+
+    def test_check_warns_about_folders_a_temp_cleaner_may_empty(self):
+        self.write_config(base_config(worktreeRoot=str(Path(tempfile.gettempdir()) / "lanes")))
+        out = self.mm("config-check")[1]
+        self.assertIn("WARN worktreeRoot is inside the system temp folder", out)
+        self.write_config(base_config(worktreeRoot="X:/mission-manager/repo/worktrees"))
+        self.assertNotIn("WARN", self.mm("config-check")[1])
+
     def test_init_template_then_check_lists_what_is_missing(self):
         self.fake.on(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], Result(0, str(self.repo / ".git") + "\n"))
         (self.repo / ".git" / "info").mkdir(parents=True)

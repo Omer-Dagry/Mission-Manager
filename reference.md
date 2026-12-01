@@ -10,7 +10,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `maxSessions`, `maxTests` | parallel workers; simultaneous `mm test` runs (`null` = unlimited) |
 | `checkInSeconds` | how often `mm watch` looks for stopped threads (default 30, at least 10; a look is one or two t3 CLI calls and no model); `null` = no watcher and no check-in. The scheduled-task fallback always uses 15 minutes |
 | `ignoreOverlap` | `true` = run lanes with overlapping areas anyway (expect conflicts) |
-| `worktreeRoot` | folder for lane worktrees (relative = from the repo root) |
+| `worktreeRoot` | folder for lane worktrees (relative = from the repo root). `mm config-init` fills `<home>/<repo>/worktrees`; home = `$MM_HOME`, else `<system drive>/mission-manager` (Windows) or `~/mission-manager`. Keep everything mm creates outside the repo under `<home>/<repo>/` (for example `CI` for `testIsolation.env` and `sweepDir` folders). Never a temp folder: `config-check` warns, because cleaners empty those |
 | `envFiles` | untracked files copied into each new worktree (never read) |
 | `tools` | full paths for `gh`, `acli`, `bash`, `t3`; `null` = on PATH (`t3`: then the desktop app's `~/.t3/bin`). For `bash` on Windows, `null` = the one that ships with git (never the WSL launcher) |
 | `providers` | providers the user chose, by `providerInstanceId`. Asked on every new run; this is the last answer. Every `models.*` and `review.levels.*` entry must use one of them |
