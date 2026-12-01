@@ -97,6 +97,17 @@ class Dispatch(DispatchTest):
         self.assertEqual(code, 0, out)
         self.assertTrue(self.fake.called("git", "worktree", "add"))
 
+    def test_relative_worktree_root_is_resolved_against_the_repo(self):
+        """t3code needs an absolute worktreePath, and the lane guard resolves it from inside the worktree."""
+        self.setup_state(mission("A-1", "L1"), worktreeRoot="../rel-wts")
+        code, out = self.mm("dispatch", "A-1")
+        self.assertEqual(code, 0, out)
+        wt = self.state()["lanes"][0]["worktree"]
+        self.assertTrue(Path(wt).is_absolute(), wt)
+        self.assertEqual(Path(wt), self.repo.resolve().parent / "rel-wts" / "L1")
+        launch = json.loads(next(l for l in out.splitlines() if l.startswith("LAUNCH ")).split(" ", 2)[2])
+        self.assertEqual(launch["workspaceStrategy"]["worktreePath"], wt)
+
     def test_invalid_config_blocks_dispatch(self):
         self.setup_state(mission("A-1", "L1"), testCommand="")
         code, out = self.mm("dispatch", "A-1")

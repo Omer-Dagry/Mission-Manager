@@ -10,7 +10,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `maxSessions`, `maxTests` | parallel workers; simultaneous `mm test` runs (`null` = unlimited) |
 | `checkInMinutes` | how often a scheduled task wakes the manager to find stopped threads (`null` = no check-in) |
 | `ignoreOverlap` | `true` = run lanes with overlapping areas anyway (expect conflicts) |
-| `worktreeRoot` | folder for lane worktrees |
+| `worktreeRoot` | folder for lane worktrees (relative = from the repo root) |
 | `envFiles` | untracked files copied into each new worktree (never read) |
 | `tools` | full paths for `gh`, `acli`, `bash`; `null` = on PATH. For `bash` on Windows, `null` = the one that ships with git (never the WSL launcher) |
 | `providers` | providers the user chose, by `providerInstanceId`. Asked on every new run; this is the last answer. Every `models.*` and `review.levels.*` entry must use one of them |

@@ -3,6 +3,7 @@
 mm cannot call t3code. It prepares the worktree, prompt and state, then prints one request line the manager
 model executes (threads.py): `LAUNCH <KEY> {t3_thread_launch arguments}` or `SEND <KEY> {t3_thread_send arguments}`.
 """
+import os
 import re
 import shutil
 import sys
@@ -268,7 +269,8 @@ def guard_worktree(ctx, st, ln, wt, base):
 
 def create_worktree(ctx, st, ln, base):
     cfg = st["config"]
-    wt = fwd(Path(cfg["worktreeRoot"]) / ln["id"])
+    # absolute: t3code and the lane guard use it from other folders (a relative worktreeRoot is relative to the repo)
+    wt = fwd(Path(os.path.abspath(ctx.repo / cfg["worktreeRoot"] / ln["id"])))
     if Path(wt).exists() and (not Path(wt).is_dir() or any(Path(wt).iterdir())):  # an empty leftover is fine
         raise MMError(f"{wt} exists but is not recorded as {ln['id']}'s worktree; inspect it (never deleted)")
     for args in (("fetch", "origin", base), ("worktree", "add", "--detach", wt, f"origin/{base}")):
