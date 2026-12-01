@@ -105,6 +105,13 @@ def repo_rules(cfg):
     return "\n".join(lines)
 
 
+def manager_thread(ctx):
+    try:
+        return threads.manager_id(ctx)
+    except MMError:
+        return ""
+
+
 def prompt_values(ctx, st, m, ln, worktree=None):
     cfg = st["config"]
     rev = cfg.get("review") or {}
@@ -116,7 +123,8 @@ def prompt_values(ctx, st, m, ln, worktree=None):
             "maxRounds": rev.get("maxRounds", ""), "selfTag": rev.get("selfTag", ""),
             "levelGuide": rev.get("levelGuide", ""), "levels": ", ".join(rev.get("levels") or {}),
             "defaultLevel": rev.get("default", ""), "mm": MM_CALL, "emulatorRule": emulator_rule(cfg, m),
-            "repoRules": repo_rules(cfg), "pausedRules": S.paused_rules(cfg, m["id"])}
+            "repoRules": repo_rules(cfg), "pausedRules": S.paused_rules(cfg, m["id"]),
+            "manager": manager_thread(ctx)}
 
 
 def last_ingested(ctx, key, status):
@@ -133,7 +141,8 @@ def build_prompt(ctx, st, m, ln, kind, answer=None, worktree=None):
     phase = hb.phase if hb else "unknown"
     err = m.get("lastError") or "unknown error"
     paused = S.tests_paused(ctx)
-    flags = {"paused": paused, "emulator": bool(st["config"].get("emulator")), "repoRules": bool(v["repoRules"])}
+    flags = {"paused": paused, "emulator": bool(st["config"].get("emulator")), "repoRules": bool(v["repoRules"]),
+             "manager": bool(v["manager"])}
 
     def full():
         return render(read_text(TEMPLATE), v, v["delivery"], flags)

@@ -250,10 +250,39 @@ def beat(ctx, token):
     return True
 
 
+def run_files_gone(ctx):
+    return not ctx.state_path.exists()
+
+
+def raise_alarm(ctx, manager):
+    """The run's files vanished (a deleted repo or .missions folder, a cleaned temp folder). Nothing can be watched
+    or reported through mm any more, so this is the one thing the watcher has to say: a silent exit would leave the
+    manager waiting for messages that cannot come. `manager` was read while the files still existed."""
+    text = (f"mm watch: {ctx.state_path} no longer exists (the repo or its .missions folder was deleted or moved). "
+            f"Nothing is being watched any more and workers cannot report through mm. Look at {ctx.repo} and at the "
+            f"workers' threads before anything else; do not dispatch.")
+    log(text)
+    if not manager:
+        return
+    try:
+        t3.send(manager, text)
+    except t3.Failed as e:
+        log(f"could not message {manager}: {e}")
+
+
 def loop(ctx, token):
     log(f"watching (pid {os.getpid()})")
+    try:
+        manager = threads.manager_id(ctx)
+    except MMError:
+        manager = None
     delay = BEAT_SEC
-    while beat(ctx, token):
+    while True:
+        if run_files_gone(ctx):
+            raise_alarm(ctx, manager)
+            return
+        if not beat(ctx, token):
+            break
         try:
             delay = tick(ctx)
         except Exception as e:  # a bad look (state mid-edit, server restarting) must not end the watch
@@ -261,6 +290,9 @@ def loop(ctx, token):
             delay = max(delay or CONFIRM_SEC, CONFIRM_SEC)
         if delay is None:
             with watch_lock(ctx):  # ensure() must not trust a record that is about to go
+                if run_files_gone(ctx):
+                    raise_alarm(ctx, manager)
+                    return
                 if anything_live(ctx):
                     delay = CONFIRM_SEC
                 else:
@@ -271,7 +303,7 @@ def loop(ctx, token):
         while left > 0:
             clock.sleep(min(BEAT_SEC, left))
             left -= BEAT_SEC
-            if not beat(ctx, token):
+            if run_files_gone(ctx) or not beat(ctx, token):
                 break
     log("stopped or replaced")
 

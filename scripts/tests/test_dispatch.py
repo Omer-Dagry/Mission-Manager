@@ -149,6 +149,14 @@ class Resume(DispatchTest):
         ln = lane("L1", ["A-1"], "A-1", wt, "th1")
         self.setup_state(mission("A-1", "L1", status, **kw), lanes=[ln])
 
+    def test_the_worker_can_reach_the_manager_when_mm_cannot(self):
+        """MM reads the manager thread id from a file in .missions; a worker whose run files are gone has nothing."""
+        self.waiting("partial_retry")
+        self.mm("resume", "A-1", "--kind", "retry", "--fresh")
+        prompt = self.p("prompts", "A-1.retry-new.txt").read_text(encoding="utf-8")
+        self.assertIn("t3_thread_send with threadId mgr-1", prompt)
+        self.assertIn("no .missions/state.json", prompt)
+
     def test_decision_messages_the_same_worker(self):
         self.waiting(question="q")
         code, out = self.mm("resume", "A-1", "--kind", "decision", "--answer", "use B.")

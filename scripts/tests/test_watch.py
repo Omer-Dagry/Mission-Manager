@@ -269,6 +269,31 @@ class Lifetime(WatchTest):
         self.assertEqual(self.mm("watch", "run", "--token", token)[0], 0)
         self.assertEqual(len(sleeps), 1)
 
+    def wipe(self):
+        """Everything under .missions deleted at once, the watcher's own record included."""
+        for name in ("state.json", "config.json", "manager-thread", "watch.json", "watch-memory.json"):
+            self.p(name).unlink(missing_ok=True)
+
+    def test_losing_the_run_files_is_an_alarm_not_a_stop(self):
+        self.ensure()
+        token = self.record()["token"]
+        clock.set_sleep(lambda seconds: self.wipe())
+        self.assertEqual(self.mm("watch", "run", "--token", token)[0], 0)
+        self.assertEqual([to for to, _ in self.sent], ["mgr-1"])  # the thread id was read before the files went
+        self.assertIn("state.json no longer exists", self.sent[0][1])
+        self.assertIn("do not dispatch", self.sent[0][1])
+
+    def test_a_wipe_before_the_first_look_is_also_told(self):
+        self.ensure()
+        token = self.record()["token"]
+        self.p("state.json").unlink()
+        self.assertEqual(self.mm("watch", "run", "--token", token)[0], 0)
+        self.assertEqual([to for to, _ in self.sent], ["mgr-1"])
+
+    def test_a_deliberate_stop_tells_nobody(self):
+        self.test_the_loop_ends_when_stopped()
+        self.assertEqual(self.sent, [])
+
     def test_a_replaced_watcher_exits_at_once(self):
         self.ensure()
         self.assertEqual(self.mm("watch", "run", "--token", "old")[0], 0)

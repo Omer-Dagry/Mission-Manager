@@ -60,6 +60,9 @@ Escalate = `MM report {{key}} --status needs_decision --question "<decision, opt
 Tests failing after 2 fix rounds → `MM report {{key}} --status failed --notes "<reason>"`, then stop.
 A usage limit about to stop you (only this) → `MM report {{key}} --status partial --notes "usage limit, resets <time>; left: <what>"` if you still can. `partial` is for real usage limits only.
 Nothing else is reported mid-ticket. Never end your last turn without a report.
+{{#manager}}
+If MM itself cannot run because the run's files are gone (`no .missions/state.json`, or your folder is no longer a git repository), nothing can be reported through MM. Do not retry, recreate or repair anything: call t3_thread_send with threadId {{manager}} and a message saying what you found (the error, what you were doing), then stop.
+{{/manager}}
 
 Final report (push mode, or pr mode when `MM review merge` ran without --summary): `MM report {{key}} --status merged --summary "<one line for later missions>" --areas "<dirs/modules you now know well>" --tests "<what ran, result>" [--notes "<follow-ups, oddities>"]`. It fills PR, ROUNDS, COMMITS and FILES and moves the ticket to its done status. One report, then stop.
 
