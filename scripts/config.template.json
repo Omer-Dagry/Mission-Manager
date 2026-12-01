@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "baseBranch": "",
+  "delivery": "pr",
+  "maxSessions": 3,
+  "maxTests": null,
+  "checkInMinutes": 15,
+  "worktreeRoot": "",
+  "envFiles": [],
+  "tools": {"gh": null, "acli": null, "bash": null},
+
+  "providers": [],
+  "models": {
+    "tiers": {
+      "small": {"provider": "", "model": "", "options": {}},
+      "medium": {"provider": "", "model": "", "options": {}},
+      "large": {"provider": "", "model": "", "options": {}}
+    },
+    "default": "medium",
+    "intake": {"provider": "", "model": "", "options": {}},
+    "tierGuide": {
+      "small": "mechanical: config or static edits, copy, docs, renames, obvious one-file fixes, tests for working code",
+      "medium": "typical features: a screen, CRUD on an existing pattern, migration plus logic mirroring a sibling, test suites",
+      "large": "complex only: new cross-cutting engine, security or tenancy, concurrency, tricky algorithms, wide refactors"
+    }
+  },
+
+  "review": {
+    "instructions": null,
+    "levels": {
+      "light": {"provider": "", "model": "", "options": {}},
+      "standard": {"provider": "", "model": "", "options": {}},
+      "deep": {"provider": "", "model": "", "options": {}}
+    },
+    "default": "standard",
+    "levelGuide": "light: docs, copy, tests, trivial config. standard: normal feature or bug fix. deep: auth, tenancy, payments, data migration, infrastructure, or anything costly to reverse.",
+    "isolation": "worktree",
+    "maxRounds": 4,
+    "selfTag": "🤖 Worker:"
+  },
+
+  "jira": null,
+
+  "testCommand": "",
+  "analyzeCommand": null,
+  "testTimeoutMin": 25,
+  "minFreeRamGb": 0,
+  "ramWaitMaxMin": 20,
+  "testIsolation": null,
+  "emulator": null,
+  "conflictResolver": null,
+
+  "compileCheckHint": null,
+  "workerInstructions": [],
+  "workerNotes": null,
+  "removeBindMountContainers": false,
+  "ignoreOverlap": false
+}

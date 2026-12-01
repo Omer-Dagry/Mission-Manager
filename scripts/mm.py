@@ -2,7 +2,8 @@
 import sys
 
 if sys.version_info < (3, 11):
-    sys.stderr.write("ERR mm.py needs Python 3.11+\n")
+    sys.stderr.write(f"ERR mm.py needs Python 3.11+ (this is {sys.version.split()[0]}); run it with a newer "
+                     "interpreter\n")
     sys.exit(2)
 
 import argparse
@@ -24,6 +25,12 @@ def build_parser():
     p = argparse.ArgumentParser(prog="mm", parents=[common])
     sp = p.add_subparsers(dest="cmd", required=True)
 
+    c = sp.add_parser("config-init", parents=[common], help="write a config.json template into .missions/")
+    c.set_defaults(fn=manager.cmd_config_init)
+
+    c = sp.add_parser("config-check", parents=[common], help="validate .missions/config.json")
+    c.set_defaults(fn=manager.cmd_config_check)
+
     c = sp.add_parser("init", parents=[common], help="write state.json from an approved intake plan")
     c.add_argument("--plan", required=True)
     c.set_defaults(fn=manager.cmd_init)
@@ -32,18 +39,18 @@ def build_parser():
     c.add_argument("--plan", required=True)
     c.set_defaults(fn=manager.cmd_add)
 
-    c = sp.add_parser("status", parents=[common], help="slots, lanes, heartbeats, sessions")
-    c.add_argument("--reconcile", action="store_true", help="also mark lost sessions orphaned")
+    c = sp.add_parser("manager", parents=[common], help="record which t3code thread manages this run")
+    c.add_argument("--thread", help="your own thread id (orchestrator_capabilities parentThreadId)")
+    c.set_defaults(fn=manager.cmd_manager)
+
+    c = sp.add_parser("sync", parents=[common], help="find workers and reviewers that stopped without reporting")
+    c.add_argument("pairs", nargs="*", help="threadId=status from t3_thread_list; none = list what to look up")
+    c.set_defaults(fn=manager.cmd_sync)
+
+    c = sp.add_parser("status", parents=[common], help="slots, lanes, heartbeats, worker threads")
     c.set_defaults(fn=manager.cmd_status)
 
-    c = sp.add_parser("watch", parents=[common], help="manager watcher: exit on new report or timeout")
-    c.add_argument("--timeout", type=int, default=600)
-    c.add_argument("--interval", type=int, default=10)
-    c.add_argument("--ingest", action="store_true", help="on REPORT, also apply the reports")
-    c.add_argument("--tick", action="store_true", help="on REPORT or TIMEOUT, run the whole wake-up (mm tick)")
-    c.set_defaults(fn=manager.cmd_watch)
-
-    c = sp.add_parser("tick", parents=[common], help="one wake-up: scrub, reconcile, ingest, dispatch all ready lanes")
+    c = sp.add_parser("tick", parents=[common], help="scrub, status, ingest, dispatch all ready lanes")
     c.add_argument("--no-dispatch", action="store_true", help="stop after ingest")
     c.set_defaults(fn=tick.cmd_tick)
 
@@ -54,11 +61,21 @@ def build_parser():
     c.add_argument("--base", help="base branch (default: checked-out branch of the main checkout)")
     c.add_argument("--delivery", choices=["pr", "push"])
     c.add_argument("--max-sessions", type=int)
+    c.add_argument("--providers", action="append",
+                   help="providers the user chose for this run (providerInstanceId, comma list); required for a new run")
     c.add_argument("--test-command")
     c.add_argument("--out", help="plan path (default .missions/plan.draft.json)")
     c.add_argument("--no-review", action="store_true",
-                   help="skip the headless sonnet session that verifies models + areas + same-lane groups")
+                   help="skip the reviewer subagent that checks tiers, areas and same-lane groups")
     c.set_defaults(fn=intake.cmd_intake)
+
+    c = sp.add_parser("intake-apply", parents=[common], help="rebuild the draft with the intake reviewer's result")
+    c.set_defaults(fn=intake.cmd_intake_apply)
+
+    c = sp.add_parser("done", parents=[common], help="a worker reported or its thread failed: apply the report (or classify the stop), tick")
+    c.add_argument("key")
+    c.add_argument("--error", help="the thread's failure text, when it stopped without a report")
+    c.set_defaults(fn=manager.cmd_done)
 
     c = sp.add_parser("prune", parents=[common], help="delete local + remote branches of merged mission PRs")
     c.add_argument("--limit", type=int, default=300, help="merged PRs to inspect")
@@ -70,10 +87,6 @@ def build_parser():
     c = sp.add_parser("ingest", parents=[common], help="apply every pending final report")
     c.set_defaults(fn=manager.cmd_ingest)
 
-    c = sp.add_parser("nudge", parents=[common], help="rebase-nudge lanes whose PR conflicts")
-    c.add_argument("--merged", help="key that just merged (event reason)")
-    c.set_defaults(fn=manager.cmd_nudge)
-
     c = sp.add_parser("scrub", parents=[common], help="archive finished missions/lanes and their files")
     c.set_defaults(fn=manager.cmd_scrub)
 
@@ -81,13 +94,8 @@ def build_parser():
     c.add_argument("action", choices=["on", "off", "status", "finish"])
     c.set_defaults(fn=manager.cmd_drain)
 
-    c = sp.add_parser("next", parents=[common], help="dispatchable lanes + reuse decision")
+    c = sp.add_parser("next", parents=[common], help="dispatchable lanes")
     c.set_defaults(fn=dispatch.cmd_next)
-
-    c = sp.add_parser("reuse", parents=[common], help="reuse rule for KEY in its lane")
-    c.add_argument("key")
-    c.add_argument("--lane")
-    c.set_defaults(fn=dispatch.cmd_reuse)
 
     c = sp.add_parser("prompt", parents=[common], help="render a worker prompt to .missions/prompts/")
     c.add_argument("key")
@@ -95,7 +103,7 @@ def build_parser():
     c.add_argument("--answer")
     c.set_defaults(fn=dispatch.cmd_prompt)
 
-    c = sp.add_parser("dispatch", parents=[common], help="worktree + session + prompt + launch + record")
+    c = sp.add_parser("dispatch", parents=[common], help="worktree + prompt + state; prints the thread launch request")
     c.add_argument("key")
     c.add_argument("--branch", help="override <type>/<KEY>-<kebab-title>")
     c.add_argument("--force", action="store_true", help="skip readiness/slot/overlap/draining checks")
@@ -105,19 +113,13 @@ def build_parser():
     c.add_argument("key")
     c.add_argument("--kind", required=True, choices=list(dispatch.RESUME_FROM))
     c.add_argument("--answer", help="user's decision (kind decision)")
+    c.add_argument("--fresh", action="store_true", help="start a new worker instead of messaging the old one")
     c.set_defaults(fn=dispatch.cmd_resume)
 
-    c = sp.add_parser("record", parents=[common], help="record a dispatch (or --resumed) of KEY")
+    c = sp.add_parser("record", parents=[common], help="store the launched worker thread id, or a failed call")
     c.add_argument("key")
-    c.add_argument("--session", help="short id from claude --bg")
-    c.add_argument("--uuid")
-    c.add_argument("--model")
-    c.add_argument("--branch")
-    c.add_argument("--worktree")
-    c.add_argument("--retired", choices=list(manager.RETIRE_REASONS),
-                   help="why the lane's previous session was retired")
-    c.add_argument("--resumed", action="store_true", help="worker resumed after decision/limit/failure")
-    c.add_argument("--force", action="store_true", help="skip readiness/slot/draining checks")
+    c.add_argument("--thread", help="threadId from t3_thread_launch")
+    c.add_argument("--failed", help="the call failed: error text")
     c.set_defaults(fn=manager.cmd_record)
 
     c = sp.add_parser("set", parents=[common], help="change mission fields: KEY field=value ...")
@@ -158,7 +160,7 @@ def build_parser():
                    help="force a no-emulator run (no emulator lock, no-emulator timeout)")
     c.add_argument("--timeout-min", type=int, default=None, help="run wall-clock limit in minutes (0 = none)")
     c.add_argument("--no-isolate", action="store_true",
-                   help="do not append -PortOffset/-ProjectName to a run_all_tests command")
+                   help="do not append the config testIsolation flags")
     c.set_defaults(fn=worker.cmd_test, command=[])  # `-- <command>` split off in main()
 
     c = sp.add_parser("emulator", parents=[common],
@@ -170,18 +172,16 @@ def build_parser():
 
     rv = sp.add_parser("review", parents=[common], help="PR review loop (worker)")
     rsp = rv.add_subparsers(dest="rcmd", required=True)
-    c = rsp.add_parser("trigger", parents=[common], help="POST to t3code hook, record sha/time (--wait: then wait)")
+    c = rsp.add_parser("request", parents=[common], help="prepare a review round; prints the reviewer thread request")
     c.add_argument("key")
     c.add_argument("pr", nargs="?", type=int, help="PR number (default: the recorded PR; must match it)")
-    c.add_argument("--wait", action="store_true", help="then run the worker watcher (run in background)")
-    c.add_argument("--timeout", type=int, default=600)
-    c.add_argument("--interval", type=int, default=10)
-    c.set_defaults(fn=worker.cmd_review_trigger)
-    c = rsp.add_parser("wait", parents=[common], help="worker watcher (run in background)")
+    c.add_argument("--level", help="a name in config review.levels (default: the last one used, else review.default)")
+    c.add_argument("--new-reviewer", action="store_true", help="launch a new reviewer thread instead of messaging the last")
+    c.set_defaults(fn=worker.cmd_review_request)
+    c = rsp.add_parser("record", parents=[common], help="store the launched reviewer thread id")
     c.add_argument("key")
-    c.add_argument("--timeout", type=int, default=600)
-    c.add_argument("--interval", type=int, default=10)
-    c.set_defaults(fn=worker.cmd_review_wait)
+    c.add_argument("--thread", required=True)
+    c.set_defaults(fn=worker.cmd_review_record)
     c = rsp.add_parser("check", parents=[common], help="read PR once, judge approval/changes")
     c.add_argument("key")
     c.set_defaults(fn=worker.cmd_review_check)
@@ -219,7 +219,7 @@ def build_parser():
     c.add_argument("--trailer", action="append", default=[], help="extra footer line, e.g. the attribution trailer")
     c.set_defaults(fn=delivery.cmd_commit, command=[])
 
-    c = sp.add_parser("pr", parents=[common], help="push branch, open PR (Jira links built in), trigger review, Jira review stage")
+    c = sp.add_parser("pr", parents=[common], help="push branch, open PR (ticket links built in), Jira review stage, print the review request")
     c.add_argument("key")
     c.add_argument("--title", required=True)
     g = c.add_mutually_exclusive_group()
@@ -227,12 +227,10 @@ def build_parser():
     g.add_argument("--body-file")
     c.add_argument("--tests", help="tests status text, posted as a PR comment (what ran, result); required unless "
                                    "tests are paused (.missions/tests-paused)")
-    c.add_argument("--wait", action="store_true", help="then run the review watcher (run in background)")
-    c.add_argument("--timeout", type=int, default=600)
-    c.add_argument("--interval", type=int, default=10)
+    c.add_argument("--level", help="reviewer level (config review.levels)")
     c.set_defaults(fn=delivery.cmd_pr)
 
-    c = sp.add_parser("rebase", parents=[common], help="fetch+rebase (l10n auto-resolve), analyze, tests vs baseline (both skipped while tests paused), re-push+re-trigger if PR open")
+    c = sp.add_parser("rebase", parents=[common], help="fetch+rebase (l10n auto-resolve), analyze, tests vs baseline (both skipped while tests paused), re-push + new review request if PR open")
     c.add_argument("key")
     c.add_argument("--reason", help="PR comment text after a force-push")
     c.add_argument("--no-push", action="store_true")
@@ -241,7 +239,7 @@ def build_parser():
     c = sp.add_parser("jira", parents=[common], help="own ticket via acli: start | review | done")
     c.add_argument("key")
     c.add_argument("stage", choices=list(jira.STAGES))
-    c.add_argument("--pr", help="PR url for the review comment (default: from mm review trigger)")
+    c.add_argument("--pr", help="PR url for the review comment (default: from mm pr)")
     c.set_defaults(fn=worker.cmd_jira)
 
     c = sp.add_parser("report", parents=[common], help="write the final report (COMMITS/FILES from git)")
@@ -255,7 +253,7 @@ def build_parser():
     c.add_argument("--base-sha", help="push mode: origin/<base> sha taken before the push")
     c.set_defaults(fn=worker.cmd_report)
 
-    c = sp.add_parser("migrate", parents=[common], help="upgrade .missions/ to schema v2 (idempotent)")
+    c = sp.add_parser("migrate", parents=[common], help="upgrade .missions/ to schema v3 + config.json (idempotent)")
     c.set_defaults(fn=manager.cmd_migrate)
     return p
 

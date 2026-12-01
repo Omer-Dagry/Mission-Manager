@@ -7,7 +7,6 @@ what is already true, so a retried stage is safe.
 import json
 
 from . import run
-from . import state as S
 from .out import MMError, short
 
 STAGES = ("start", "review", "done")
@@ -15,13 +14,12 @@ FIELDS = "key,status,assignee,labels"
 
 
 def jira_cfg(st):
-    return S.deep_merge(S.defaults().get("jira", {}), st["config"].get("jira", {}))
+    return st["config"].get("jira") or {}
 
 
 def ticket_key(st, m):
-    """Jira key of mission m, or None when the run is not Jira-backed (requirements doc)."""
-    cfg = st["config"].get("jira", {})
-    if (st.get("source") or {}).get("type") != "jira" and not (cfg.get("siteUrl") or cfg.get("cloudId")):
+    """Jira key of mission m, or None when the run is not Jira-backed (config.jira = null)."""
+    if not st["config"].get("jira"):
         return None
     return m.get("jira") or None
 
@@ -104,7 +102,7 @@ def apply(ctx, st, m, stage, pr=None, comment=True):
     elif stage == "review":
         if comment:
             if not pr:
-                raise MMError("review stage needs the PR url (--pr, or run mm review trigger first)")
+                raise MMError("review stage needs the PR url (--pr, or run mm pr first)")
             ctx.act(f"acli comment {key}: PR {pr}", write, f"comment {key}",
                     ["comment", "create", "--key", key, "--body", f"PR: {pr}"])
             done.append("PR comment")

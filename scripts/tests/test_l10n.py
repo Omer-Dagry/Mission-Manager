@@ -4,7 +4,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from helpers import MMTest
+from helpers import MMTest, base_config
 from mmlib import l10n, run
 from mmlib.run import Result
 
@@ -72,6 +72,7 @@ class RealRebase(MMTest):
         self.git("config", "user.name", "t")
         self.git("config", "core.autocrlf", "false")
         (self.repo / ".git" / "info" / "exclude").write_text(".missions/\n", encoding="utf-8")
+        self.write_config(base_config(conflictResolver="flutter-l10n"))
         (self.repo / "frontend").mkdir()
         (self.repo / "frontend" / "l10n.yaml").write_text("arb-dir: lib/l10n\n", encoding="utf-8")
         (self.repo / "frontend" / "pubspec.yaml").write_text("name: app\n", encoding="utf-8")

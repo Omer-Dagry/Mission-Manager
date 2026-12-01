@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from . import run
+from . import config as C
 from .fsio import read_text, write_atomic
 from .out import MMError, UsageError, emit, short, sub
 
@@ -227,6 +228,8 @@ def resolve_step(ctx, conf):
 
 
 def cmd_l10n_resolve(ctx, args):
+    if C.load(ctx).get("conflictResolver") != "flutter-l10n":
+        raise UsageError("config.conflictResolver is not flutter-l10n")
     if not rebase_in_progress():
         raise UsageError("no rebase in progress (run during a stopped `git rebase origin/<base>`)")
     all_files, total_added, steps = set(), 0, 0
@@ -251,5 +254,5 @@ def cmd_l10n_resolve(ctx, args):
     sub(f"files: {', '.join(sorted(all_files)) or '-'}")
     if not getattr(args, "quiet", False):
         emit("NEXT", f"flutter analyze (no new issues in touched files) → mm test {args.key} --compare → "
-                     f"git push --force-with-lease → mm review comment {args.key} \"<why>\" → mm review trigger")
+                     f"git push --force-with-lease → mm review comment {args.key} \"<why>\" → mm review request {args.key}")
     return 0

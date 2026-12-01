@@ -1,4 +1,4 @@
-"""Android emulator policy: ONE emulator machine-wide (config emulatorAvd / emulatorSerial), booted only by mm.
+"""Android emulator policy (optional: config.emulator): ONE emulator machine-wide, booted only by mm.
 
 ensure(): an emulator online in adb -> its serial; an emulator process for the configured AVD already starting ->
 wait for boot; no emulator process at all -> boot the AVD detached, then wait. Refuses to boot while any other
@@ -13,11 +13,9 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from . import clock, liveness, run
+from . import clock, procs, run
 from .out import MMError, emit, sub
 
-DEFAULTS = {"emulatorAvd": "Test_Phone", "emulatorSerial": "emulator-5554", "androidSdk": r"X:\Android\Sdk",
-            "emulatorHeadless": False, "emulatorBootMaxMin": 4, "emulatorIdleCloseMin": 5}
 BOOT_POLL_SEC = 5
 QEMU_PREFIX = "qemu-system"
 LAUNCHERS = {"emulator.exe", "emulator"}
@@ -25,8 +23,10 @@ _AVD_RE = re.compile(r"""(?:^|\s)-avd\s+["']?([^\s"']+)""")
 
 
 def conf(cfg, key):
-    v = (cfg or {}).get(key)
-    return DEFAULTS[key] if v is None else v
+    emu = (cfg or {}).get("emulator")
+    if not emu:
+        raise MMError("config.emulator is null: this repo has no emulator stage")
+    return emu[key]
 
 
 def _sdk_exe(cfg, *parts):
@@ -44,8 +44,8 @@ def emulator_exe(cfg):
 
 
 def boot_args(cfg):
-    args = [emulator_exe(cfg), "-avd", conf(cfg, "emulatorAvd"), "-no-snapshot-save", "-no-audio"]
-    return args + (["-no-window"] if conf(cfg, "emulatorHeadless") else [])
+    args = [emulator_exe(cfg), "-avd", conf(cfg, "avd"), "-no-snapshot-save", "-no-audio"]
+    return args + (["-no-window"] if conf(cfg, "headless") else [])
 
 
 # ---------- adb ----------
@@ -107,7 +107,7 @@ def _cmdlines(pids):
 
 def emulator_processes(table=None):
     """Emulator launchers + qemu-system* processes (any AVD), or None when the process table is unreadable."""
-    table = table if table is not None else liveness.proc_table()
+    table = table if table is not None else procs.proc_table()
     if table is None:
         return None
     pids = sorted(pid for pid, n in table.names.items()
@@ -146,7 +146,7 @@ def spawn_detached(args, log_path=None):
 # ---------- ensure ----------
 
 def _wait(cfg, on_tick, prefer):
-    max_min = float(conf(cfg, "emulatorBootMaxMin"))
+    max_min = float(conf(cfg, "bootMaxMin"))
     for _ in range(max(1, int(max_min * 60 // BOOT_POLL_SEC))):
         clock.sleep(BOOT_POLL_SEC)
         if on_tick:
@@ -160,7 +160,7 @@ def _wait(cfg, on_tick, prefer):
 
 def ensure(cfg, on_tick=None, log_path=None):
     """(serial, how): how = online | waited | booted. Raises MMError when no booted emulator can be had."""
-    avd, want = conf(cfg, "emulatorAvd"), conf(cfg, "emulatorSerial")
+    avd, want = conf(cfg, "avd"), conf(cfg, "serial")
     devs = online_devices(cfg)
     if devs:
         serial = want if want in devs else devs[0]
@@ -168,7 +168,7 @@ def ensure(cfg, on_tick=None, log_path=None):
             emit("WARN", f"{len(devs)} emulators online ({', '.join(devs)}), policy is one; using {serial}")
         if booted(cfg, serial):
             return serial, "online"
-        emit("WAIT", f"{serial} online, waiting for boot (max {conf(cfg, 'emulatorBootMaxMin')}m)")
+        emit("WAIT", f"{serial} online, waiting for boot (max {conf(cfg, 'bootMaxMin')}m)")
         return _wait(cfg, on_tick, serial), "waited"
     procs = emulator_processes()
     if procs is None:
@@ -179,12 +179,12 @@ def ensure(cfg, on_tick=None, log_path=None):
                       f" → wait for it to come online in adb and use it; never start a second emulator")
     if procs:
         emit("WAIT", f"emulator already starting ({'; '.join(p.describe() for p in procs)}); waiting for boot "
-                     f"(max {conf(cfg, 'emulatorBootMaxMin')}m)")
+                     f"(max {conf(cfg, 'bootMaxMin')}m)")
         return _wait(cfg, on_tick, want), "waited"
     args = boot_args(cfg)
     pid = spawn_detached(args, log_path)
     emit("BOOT", f"started {avd} (pid {pid}): {' '.join(args[1:])}; waiting for boot "
-                 f"(max {conf(cfg, 'emulatorBootMaxMin')}m)")
+                 f"(max {conf(cfg, 'bootMaxMin')}m)")
     return _wait(cfg, on_tick, want), "booted"
 
 
@@ -208,7 +208,7 @@ def qemu_identities():
 
 def device_driven(table=None):
     """True when some host process is working with the device. Unreadable = True (never close blind)."""
-    table = table if table is not None else liveness.proc_table()
+    table = table if table is not None else procs.proc_table()
     if table is None:
         return True
     pids = sorted(pid for pid, n in table.names.items() if (n or "").lower() in DRIVER_NAMES)
@@ -231,26 +231,15 @@ def close(cfg, serial):
 
 # ---------- duplicate guard (mm status) ----------
 
-def _owner(table, pid, agents):
-    """Claude session that (transitively) started pid, e.g. `session ab12`, else `session ?`."""
-    by_pid = {a.get("pid"): a for a in agents or [] if isinstance(a.get("pid"), int)}
-    seen = set()
-    while table is not None and pid and pid not in seen and len(seen) < 16:
-        seen.add(pid)
-        if pid in by_pid:
-            return f"session {by_pid[pid].get('id') or by_pid[pid].get('sessionId') or pid}"
-        pid = table.parents.get(pid)
-    return "session ?"
-
-
-def warn_duplicates(cfg, agents=None):
+def warn_duplicates(cfg):
     """WARN when more than one qemu-system* runs (policy: one emulator). Never kills. Returns the count."""
+    if not (cfg or {}).get("emulator"):
+        return 0
     qemu = [p for p in emulator_processes() or [] if p.qemu]
     if len(qemu) < 2:
         return len(qemu)
-    table = liveness.proc_table()  # parent chains (rare path: only with duplicates)
-    emit("WARN", f"{len(qemu)} emulators running, policy is ONE ({conf(cfg, 'emulatorAvd')} "
-                 f"{conf(cfg, 'emulatorSerial')}); mm closes none of them here: user decides which to keep")
+    emit("WARN", f"{len(qemu)} emulators running, policy is ONE ({conf(cfg, 'avd')} "
+                 f"{conf(cfg, 'serial')}); mm closes none of them here: user decides which to keep")
     for p in qemu:
-        sub(f"{p.describe()} parent {_owner(table, p.ppid, agents)}")
+        sub(p.describe())
     return len(qemu)

@@ -1,20 +1,21 @@
 """One emulator machine-wide: emulator lock in mm test, mm emulator ensure, duplicate WARN. No real adb/emulator."""
 from unittest import mock
 
-from helpers import NOW, MMTest, agents_json, lane, mission, state
-from mmlib import clock, emulator, liveness, run, worker
+from helpers import NOW, MMTest, base_config, emulator_cfg, lane, mission, state
+from mmlib import clock, dispatch, emulator, procs, run, worker
 from mmlib import state as S
 from mmlib.emulator import emulator_processes as REAL_PROCS  # bound before helpers patch the module attribute
 from mmlib.run import Result
 
-ADB = emulator.adb_exe({})
+CFG = base_config()
+ADB = emulator.adb_exe(CFG)
 GATE = "pwsh -NoProfile -File ./tests/run_all_tests.ps1 -SkipSlowSuite"
 T0 = NOW.timestamp()
 
 
 def table(*rows):
     """rows: (pid, ppid, name, started_epoch)."""
-    return liveness.ProcTable([r[:3] for r in rows], {r[0]: r[3] for r in rows}.get)
+    return procs.ProcTable([r[:3] for r in rows], {r[0]: r[3] for r in rows}.get)
 
 
 class EmulatorTest(MMTest):
@@ -22,8 +23,8 @@ class EmulatorTest(MMTest):
         super().setUp()
         # frontend mission (areas): the emulator lane runs; non-frontend ones skip it (FrontendWaiver below)
         self.write_state(state([mission("A-1", "L1", "running", branch="feat/A-1", areas=["src/frontend/lib"])],
-                               [lane("L1", ["A-1"], "A-1")], serializeTests=True, minFreeRamGb=0))
-        self.ports = mock.patch.object(worker, "ports_free", lambda offset, bases=worker.STACK_BASE_PORTS: True)
+                               [lane("L1", ["A-1"], "A-1")], maxTests=1, minFreeRamGb=0))
+        self.ports = mock.patch.object(worker, "ports_free", lambda offset, bases: True)
         self.ports.start()
 
     def tearDown(self):
@@ -47,7 +48,7 @@ class EmulatorTest(MMTest):
         for shell in ("pwsh", "powershell", "ps"):
             self.fake.on([shell], Result(0, text))
         return [mock.patch.object(emulator, "emulator_processes", side_effect=lambda t=None: REAL_PROCS(t)),
-                mock.patch.object(liveness, "proc_table", return_value=tbl)]
+                mock.patch.object(procs, "proc_table", return_value=tbl)]
 
 
 class TestLocking(EmulatorTest):
@@ -103,7 +104,7 @@ class TestLocking(EmulatorTest):
 
 class FrontendWaiver(EmulatorTest):
     """Owner waiver: non-frontend missions never run the emulator lane; mm test injects -SkipUiTests."""
-    WAIVER = "Emulator integration skipped with the repo owner's explicit permission (non-frontend ticket)"
+    WAIVER = CFG["emulator"]["waiver"]
 
     def set_mission(self, **kw):
         st = self.state()
@@ -116,7 +117,7 @@ class FrontendWaiver(EmulatorTest):
         self.assertFalse(seen["emu_lock"])
         self.assertNotIn("ANDROID_SERIAL", seen["env"])
         self.assertEqual(self.fake.called(ADB), [])
-        self.assertIn("NOTE non-frontend ticket: emulator lane skipped (owner waiver) - say so in the PR body", out)
+        self.assertIn("NOTE emulator stage skipped for this mission: say so in the PR body", out)
         self.assertIn(self.WAIVER, out)
         self.assertNotIn("EMULATOR", out)
 
@@ -130,14 +131,14 @@ class FrontendWaiver(EmulatorTest):
             code, out, seen = self.gate("--", cmd)
             self.assertEqual(code, 0, out)
             self.assertEqual(seen["cmd"].lower().count("-skipuitests"), cmd.lower().count("-skipuitests"))
-            self.assertNotIn("non-frontend ticket", out)
+            self.assertNotIn("emulator stage skipped", out)
 
     def test_frontend_gate_unchanged(self):
         code, out, seen = self.gate("--", GATE)  # setUp mission: areas src/frontend/lib
         self.assertEqual(code, 0, out)
         self.assertNotIn("SkipUiTests", seen["cmd"])
         self.assertTrue(seen["emu_lock"])
-        self.assertNotIn("non-frontend ticket", out)
+        self.assertNotIn("emulator stage skipped", out)
 
     def test_emulator_flag_overrides_waiver(self):
         self.set_mission(areas=["src/backend"])
@@ -148,30 +149,35 @@ class FrontendWaiver(EmulatorTest):
         self.assertIn("EMULATOR emulator-5554", out)
 
     def test_explicit_frontend_flag_wins_over_areas(self):
-        self.set_mission(frontend=False)  # areas say frontend, flag says no
+        self.set_mission(emulator=False)  # areas say frontend, flag says no
         self.assert_skipped(*self.gate("--", GATE))
         self.fake.calls.clear()
-        self.set_mission(frontend=True, areas=["src/backend"])
+        self.set_mission(emulator=True, areas=["src/backend"])
         code, out, seen = self.gate("--", GATE)
         self.assertEqual(code, 0, out)
         self.assertTrue(seen["emu_lock"])
         self.assertNotIn("SkipUiTests", seen["cmd"])
 
     def test_is_frontend_derivation(self):
-        fe = S.is_frontend
+        fe = lambda m: S.needs_emulator(CFG, m)
         self.assertTrue(fe({"areas": ["tests/integration/frontend"]}))
         self.assertTrue(fe({"areas": ["src\\frontend\\lib\\src"]}))
         self.assertTrue(fe({"areas": ["lib/src/x"]}))
         self.assertFalse(fe({"areas": ["src/backend/App.Api"], "title": "Flutter shows wrong text"}))  # areas win
         self.assertTrue(fe({"areas": [], "title": "Flutter map: OSM credit"}))  # no areas: title fallback
         self.assertFalse(fe({"areas": [], "title": "Docs: runbook", "goal": "deployment"}))
-        self.assertFalse(fe({"areas": ["src/frontend"], "frontend": False}))
+        self.assertFalse(fe({"areas": ["src/frontend"], "emulator": False}))
 
     def test_worker_prompt_states_rule(self):
-        from mmlib import dispatch
-        self.assertIn(self.WAIVER, dispatch.frontend_rule({"areas": ["src/backend"]}))
-        self.assertNotIn(self.WAIVER, dispatch.frontend_rule({"areas": ["src/frontend"]}))
-        self.assertIn("{{frontendRule}}", dispatch.read_text(dispatch.TEMPLATE))
+        self.assertIn(self.WAIVER, dispatch.emulator_rule(CFG, {"areas": ["src/backend"]}))
+        self.assertNotIn(self.WAIVER, dispatch.emulator_rule(CFG, {"areas": ["src/frontend"]}))
+        self.assertIn("{{emulatorRule}}", dispatch.read_text(dispatch.TEMPLATE))
+
+    def test_no_emulator_config_never_needs_it(self):
+        off = base_config(emulator=None)
+        self.assertFalse(S.needs_emulator(off, {"areas": ["src/frontend"], "emulator": True}))
+        self.assertFalse(worker.uses_emulator(off, GATE))
+        self.assertEqual(dispatch.emulator_rule(off, {}), "")
 
 
 class Ensure(EmulatorTest):
@@ -218,14 +224,14 @@ class Ensure(EmulatorTest):
         self.assertTrue(args[0].lower().endswith(("emulator.exe", "emulator")))
         self.assertIn("BOOT started Test_Phone (pid 4242)", out)
         self.assertIn("OK emulator emulator-5554 (booted)", out)
-        self.assertEqual(emulator.boot_args({"emulatorHeadless": True})[-1], "-no-window")
+        self.assertEqual(emulator.boot_args(base_config(emulator=emulator_cfg(headless=True)))[-1], "-no-window")
 
     def test_boot_timeout_is_an_error_and_kills_nothing(self):
         self.fake.on([ADB, "devices"], Result(0, ""))
         emulator.spawn_detached.side_effect = None
         emulator.spawn_detached.return_value = 1
         st = self.state()
-        st["config"]["emulatorBootMaxMin"] = 1
+        st["config"]["emulator"]["bootMaxMin"] = 1
         self.write_state(st)
         code, out = self.mm("emulator", "ensure")
         self.assertEqual(code, 1)
@@ -241,21 +247,17 @@ class Ensure(EmulatorTest):
 
 
 class DuplicateWarn(EmulatorTest):
-    def status(self, procs):
-        self.fake.on(["claude", "agents"], agents_json({"id": "s7", "sessionId": "u7", "pid": 300, "status": "busy"}))
-        tbl = table((300, 1, "claude.exe", T0 - 900), (301, 300, "pwsh.exe", T0 - 200), (302, 301, "emulator.exe", T0 - 120))
-        with mock.patch.object(liveness, "proc_table", return_value=tbl):
-            emulator.emulator_processes.return_value = procs
-            return self.mm("status")[1]
+    def status(self, emus):
+        emulator.emulator_processes.return_value = emus
+        return self.mm("status")[1]
 
-    def test_warns_with_avds_pids_start_and_session(self):
+    def test_warns_with_avds_pids_and_start(self):
         out = self.status([emulator.EmuProc(48208, 13792, "qemu-system-x86_64.exe", "Test_Phone", T0 - 180),
                            emulator.EmuProc(47860, 302, "qemu-system-x86_64-headless.exe", "Other_Phone", T0 - 120),
                            emulator.EmuProc(302, 301, "emulator.exe", "Other_Phone", T0 - 120)])
         self.assertIn("WARN 2 emulators running, policy is ONE", out)
-        self.assertIn("pid 48208 qemu-system-x86_64.exe AVD Test_Phone started 2026-10-19T11:57:00Z parent session ?", out)
-        self.assertIn("pid 47860 qemu-system-x86_64-headless.exe AVD Other_Phone started 2026-10-19T11:58:00Z "
-                      "parent session s7", out)
+        self.assertIn("pid 48208 qemu-system-x86_64.exe AVD Test_Phone started 2026-10-19T11:57:00Z", out)
+        self.assertIn("pid 47860 qemu-system-x86_64-headless.exe AVD Other_Phone started 2026-10-19T11:58:00Z", out)
 
     def test_single_emulator_no_warn(self):
         out = self.status([emulator.EmuProc(48208, 1, "qemu-system-x86_64.exe", "Test_Phone", T0)])

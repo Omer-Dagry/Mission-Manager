@@ -4,10 +4,10 @@ import os
 import unittest
 
 from helpers import MERGED_REPORT, lane, mission
-from mmlib import reports, worker
+from mmlib import reports
 from mmlib import state as S
 from mmlib.run import Result
-from test_dispatch import SONNET, DispatchTest
+from test_dispatch import DispatchTest
 from test_worker import HEAD, URL, WorkerTest, comment, thread
 
 AWAITING_REPORT = """STATUS: awaiting_tests
@@ -33,7 +33,6 @@ class PausedWorker(WorkerTest):
     def setUp(self):
         super().setUp()
         pause(self)
-        worker._post = lambda url, payload, timeout=30: (self.posts.append(payload), (200, "ok"))[1]
 
     def shell_calls(self):
         return [c for c in self.fake.calls if c[0] in ("bash", "cmd", "pwsh")]
@@ -62,7 +61,7 @@ class PausedWorker(WorkerTest):
         self.assertIn("SKIP analyze + tests: paused", out)
         self.assertEqual(self.shell_calls(), [])
         self.assertEqual(self.fake.called("git", "push")[0][:3], ["git", "push", "--force-with-lease"])
-        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(out.count("LAUNCH REVIEW "), 1)
         self.assertTrue(self.p("status", "A-1.baseline.json").exists())  # baseline untouched
 
     def pr_setup(self):
@@ -82,7 +81,7 @@ class PausedWorker(WorkerTest):
         self.assertEqual(code, 0, out)
         self.assertTrue(self.pr_body().rstrip().endswith(S.PAUSED_NOTE))
         self.assertIn(S.PAUSED_NOTE, self.fake.called("gh", "pr", "comment")[0][-1])
-        self.assertEqual(self.posts[0]["pr"], 14)  # review still triggered
+        self.assertIn("LAUNCH REVIEW ", out)  # review still requested
 
     def test_pr_tests_text_kept_and_note_not_duplicated(self):
         self.pr_setup()
@@ -166,7 +165,7 @@ class PausedWorker(WorkerTest):
     def test_check_no_review_yet_has_no_awaiting_hint(self):
         self.pr()
         out = self.mm("review", "check", "A-1")[1]
-        self.assertIn("NONE no review since trigger", out)
+        self.assertIn("NONE no verdict since the review was requested", out)
         self.assertNotIn("PAUSED", out)
 
 
@@ -178,13 +177,9 @@ class PausedManager(DispatchTest):
         if dirty:
             self.fake.on(["git", "-C", wt, "status"], Result(0, " M a.cs\n"))
         ln = lane("L1", ["A-1", "A-2", "A-3"], "A-1", wt, "aaaa0001")
-        ln["session"].update(uuid="aaaa0001-uuid", missions=["A-1"])
-        self.write_state(self.st(
-            [mission("A-1", "L1", "running", areas=["backend/x"], attempts=1, branch="feat/A-1-x"),
-             mission("A-2", "L1", areas=["docs"]), mission("A-3", "L1", blockedBy=["A-1"]),
-             mission("B-1", "L2", areas=["backend/x/y"])],
-            [ln, lane("L2", ["B-1"])], maxSessions=2))
-        self.claude.add("aaaa0001", live=True, tokens=40000)
+        self.setup_state(mission("A-1", "L1", "running", areas=["backend/x"], attempts=1, branch="feat/A-1-x"),
+                         mission("A-2", "L1", areas=["docs"]), mission("A-3", "L1", blockedBy=["A-1"]),
+                         mission("B-1", "L2", areas=["backend/x/y"]), lanes=[ln, lane("L2", ["B-1"])], maxSessions=2)
         self.fake.on(["git", "worktree", "add"], lambda a, c: (os.makedirs(a[4], exist_ok=True), Result(0))[1])
         pause(self)
 
@@ -206,12 +201,10 @@ class PausedManager(DispatchTest):
         st = self.state()
         a1 = self.m("A-1")
         self.assertEqual((a1["status"], a1["pr"]["number"], a1["pr"]["branch"]), ("awaiting_tests", 14, "feat/A-1-x"))
-        self.assertEqual(a1["session"]["short"], "aaaa0001")
+        self.assertEqual(a1["worker"]["threadId"], "aaaa0001")
         self.assertNotIn("A-1", st["doneKeys"])
         l1 = st["lanes"][0]
-        self.assertEqual((l1["current"], l1["session"]["short"], l1["queue"]), (None, None, ["A-1", "A-2", "A-3"]))
-        self.assertTrue(self.fake.called("claude", "stop", "aaaa0001"))
-        self.assertFalse(self.fake.called("claude", "rm"))
+        self.assertEqual((l1["current"], l1["worker"]["threadId"], l1["queue"]), (None, None, ["A-1", "A-2", "A-3"]))
         self.assertTrue(self.fake.called("git", "-C", self.wt, "switch", "--detach", "origin/staging"))
         self.assertFalse(self.fake.called("git", "branch", "-D"))
         self.assertFalse(self.fake.called("gh", "api", "-X", "DELETE"))
@@ -219,8 +212,8 @@ class PausedManager(DispatchTest):
         self.assertTrue(self.p("reports", "ingested", "A-1.1.awaiting_tests.md").exists())
         self.assertEqual(S.slots_used(st), 0)
         out = self.mm("next")[1]
-        self.assertIn("DISPATCH L1 A-2", out)
-        self.assertIn("DISPATCH L2 B-1", out)  # no area hold from the parked mission
+        self.assertIn("READY L1 A-2", out)
+        self.assertIn("READY L2 B-1", out)  # no area hold from the parked mission
         self.assertNotIn("HELD", out)
 
     def test_tick_dispatches_next_mission_under_pause(self):
@@ -254,7 +247,7 @@ class PausedManager(DispatchTest):
         code, out = self.mm("dispatch", "A-2")
         self.assertEqual(code, 1, out)
         self.assertIn("worktree dirty", out)
-        self.assertEqual(self.claude.launches, [])
+        self.assertNotIn("LAUNCH", out)
 
     def test_scrub_drain_prune_keep_it(self):
         self.park()
@@ -279,31 +272,31 @@ class PausedManager(DispatchTest):
         self.assertIn("tests still paused", out)
         os.unlink(self.p("tests-paused"))
         self.assertEqual(self.mm("resume", "A-1", "--kind", "retry")[0], 2)  # only --kind decision
-        self.claude.add("bbbb0002", live=False, tokens=1000)
         st = self.state()
         a2 = next(x for x in st["missions"] if x["id"] == "A-2")
         a2.update(status="running", branch="docs/A-2")
-        st["lanes"][0].update(current="A-2", session={"short": "bbbb0002", "uuid": "bbbb0002-uuid", "model": SONNET})
+        st["lanes"][0].update(current="A-2", worker={"threadId": "bbbb0002", "tier": "medium", "mission": "A-2"})
         self.write_state(st)
         code, out = self.mm("resume", "A-1", "--kind", "decision", "--answer", "tests back")
         self.assertEqual(code, 2)
         self.assertIn("L1 busy with A-2 (running): resume A-1 once that lane is idle", out)
-        # A-2 merges: the lane is idle, its session makes way for A-1's parked one
+        # A-2 merges: the lane is idle, its worker makes way for A-1's parked one
         self.report("A-2", MERGED_REPORT.format(pr=15, key="A-2", areas="docs"))
         self.assertEqual(self.mm("ingest")[0], 0)
         self.assertEqual(self.state()["lanes"][0]["queue"], ["A-1", "A-3"])
         code, out = self.mm("resume", "A-1", "--kind", "decision", "--answer", "tests back: run, merge")
         self.assertEqual(code, 0, out)
         self.assertTrue(self.fake.called("git", "-C", self.wt, "switch", "feat/A-1-x"))
-        args, cwd = self.claude.launches[-1]
-        self.assertEqual(args[:4], ["claude", "--bg", "--resume", "aaaa0001-uuid"])
-        self.assertIn("Decision on A-1: tests back: run, merge", args[4])
-        self.assertIn("Tests are no longer paused", args[4])
-        self.assertNotIn("TESTS PAUSED by the repo owner (full", args[4])
+        line = next(l for l in out.splitlines() if l.startswith("SEND A-1 "))
+        sent = json.loads(line[len("SEND A-1 "):])
+        self.assertEqual(sent["threadId"], "aaaa0001")
+        self.assertIn("Decision on A-1: tests back: run, merge", sent["message"])
+        self.assertIn("Tests are no longer paused", sent["message"])
+        self.assertNotIn("TESTS PAUSED by the repo owner (full", sent["message"])
         st = self.state()
         l1 = st["lanes"][0]
-        self.assertEqual((self.m("A-1")["status"], l1["current"], l1["session"]["short"]), ("running", "A-1", "aaaa0001"))
-        self.assertEqual(l1["sessionsUsed"][-1]["retiredReason"], "awaiting-resume")
+        self.assertEqual((self.m("A-1")["status"], l1["current"], l1["worker"]["threadId"]), ("running", "A-1", "aaaa0001"))
+        self.assertEqual(l1["workersUsed"][-1]["retiredReason"], "awaiting-resume")
         self.assertEqual(S.slots_used(st), 1)
         # merges later: dependent unblocks
         self.report("A-1", MERGED_REPORT.format(pr=14, key="A-1", areas="backend/x"))
@@ -327,8 +320,8 @@ class PausedManager(DispatchTest):
 class PausedPrompts(DispatchTest):
     def test_template_block_and_resume_rules_only_while_paused(self):
         wt = self.worktree("L1")
-        self.write_state(self.st([mission("A-1", "L1", "waiting_user", question="?", attempts=1, branch="feat/A-1")],
-                                 [lane("L1", ["A-1"], "A-1", wt, "aaaa0001")]))
+        self.setup_state(mission("A-1", "L1", "waiting_user", question="?", attempts=1, branch="feat/A-1"),
+                         lanes=[lane("L1", ["A-1"], "A-1", wt, "aaaa0001")])
         self.mm("prompt", "A-1")
         self.assertNotIn("TESTS PAUSED", self.p("prompts", "A-1.new.txt").read_text(encoding="utf-8"))
         self.mm("prompt", "A-1", "--kind", "decision", "--answer", "go")

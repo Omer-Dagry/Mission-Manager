@@ -5,10 +5,9 @@ import re
 from . import jira, l10n, run
 from . import state as S
 from .fsio import write_atomic
-from .manager import fwd
 from .out import MMError, UsageError, emit, short, sub
-from .worker import (cmd_review_comment, cmd_review_wait, cmd_test, do_trigger, load_review, mission_ctx, save_review,
-                     shell_cmd, tagged, write_hb)
+from .worker import (cmd_review_comment, cmd_test, do_request, load_review, mission_ctx, require_worktree,
+                     save_review, shell_cmd, tagged, write_hb)
 
 CONVENTIONAL = re.compile(r"^(feat|fix|refactor|test|build|ci|docs|perf|chore)(\([\w./,\-]+\))?!?: \S.*$")
 
@@ -22,6 +21,7 @@ def git_out(*args, timeout=120):
 
 def cmd_commit(ctx, args):
     """Conventional commit with `Refs: KEY` + trailers appended. Paths after `--` are staged first."""
+    require_worktree(ctx, args.key)
     st, m, _ = mission_ctx(ctx, args.key)
     if not CONVENTIONAL.match(args.message):
         raise UsageError("message must be `type(scope): description`, type in feat|fix|refactor|test|build|ci|docs|perf|chore")
@@ -58,7 +58,8 @@ def linkify(body, key, site):
 
 
 def cmd_pr(ctx, args):
-    """push branch → gh pr create (Jira links built in) → tests-status comment → review trigger → Jira review stage."""
+    """push branch → gh pr create (ticket links built in) → tests-status comment → Jira review stage → review request."""
+    require_worktree(ctx, args.key)
     st, m, _ = mission_ctx(ctx, args.key)
     cfg = st["config"]
     if cfg.get("delivery") != "pr":
@@ -110,7 +111,7 @@ def cmd_pr(ctx, args):
             raise MMError(f"cannot read PR number from gh output: {short(r.out, 160)}")
         num = int(mt.group(1))
         emit("OK", f"PR #{num} {url}")
-    tag = cfg.get("review", {}).get("selfTag", "🤖 Claude:")
+    tag = cfg["review"]["selfTag"]
     c = run.run(["gh", "pr", "comment", str(num), "--body", tagged(tag, f"Tests status:\n\n{tests}")], timeout=60)
     if c.ok:
         emit("OK", f"tests status commented on PR #{num}")
@@ -119,8 +120,6 @@ def cmd_pr(ctx, args):
     rv = load_review(ctx, key)
     rv["url"] = url
     save_review(ctx, key, rv)
-    if not do_trigger(ctx, key, num):
-        return 1
     try:  # Jira never blocks delivery
         line = jira.apply(ctx, st, m, "review", pr=url, comment=rv.get("jiraComment") != url)
         if line:
@@ -130,17 +129,15 @@ def cmd_pr(ctx, args):
             emit("OK", line)
     except MMError as e:
         emit("WARN", f"{e} → note in report NOTES")
-    if args.wait:
-        return cmd_review_wait(ctx, argparse.Namespace(key=key, timeout=args.timeout, interval=args.interval))
-    emit("NEXT", f"mm review wait {key} (background), then mm review check {key}")
-    return 0
+    return 0 if do_request(ctx, key, num, args.level) else 1
 
 
 # ---------- rebase ----------
 
 def cmd_rebase(ctx, args):
-    """fetch → rebase onto origin/<base> (l10n-only conflicts auto-resolved) → analyze → tests vs baseline →
-    if a PR is open and the head moved: force-with-lease push, PR comment, re-trigger review."""
+    """fetch → rebase onto origin/<base> (configured conflict resolver) → analyze → tests vs baseline →
+    if a PR is open and the head moved: force-with-lease push, PR comment, new review request."""
+    require_worktree(ctx, args.key)
     st, m, _ = mission_ctx(ctx, args.key)
     cfg, key = st["config"], args.key
     base = m.get("base") or cfg["baseBranch"]
@@ -154,7 +151,9 @@ def cmd_rebase(ctx, args):
     if not r.ok:
         if not l10n.rebase_in_progress():
             raise MMError(f"git rebase failed: {short(r.err or r.out, 240)}")
-        if l10n.cmd_l10n_resolve(ctx, argparse.Namespace(key=key, quiet=True)) != 0:
+        resolved = (cfg.get("conflictResolver") == "flutter-l10n"
+                    and l10n.cmd_l10n_resolve(ctx, argparse.Namespace(key=key, quiet=True)) == 0)
+        if not resolved:
             run.run(["git", "rebase", "--abort"])
             emit("ESCALATE", "conflict not mechanical (rebase aborted) → mm report --status needs_decision")
             return 1
@@ -184,7 +183,4 @@ def cmd_rebase(ctx, args):
     if not r.ok:
         raise MMError(f"force-with-lease push failed: {short(r.err or r.out, 240)}")
     cmd_review_comment(ctx, argparse.Namespace(key=key, text=args.reason or f"rebased onto origin/{base}; earlier approval void."))
-    if not do_trigger(ctx, key, pr):
-        return 1
-    emit("NEXT", f"mm review wait {key} (background)")
-    return 0
+    return 0 if do_request(ctx, key, pr) else 1

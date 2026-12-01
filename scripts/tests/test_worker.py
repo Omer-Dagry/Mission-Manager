@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-from helpers import MMTest, lane, mission, state
+from helpers import MMTest, isolation, lane, mission, state
 from mmlib import clock, run, worker
 from mmlib.run import Result
 
@@ -25,9 +25,8 @@ class WorkerTest(MMTest):
     def setUp(self):
         super().setUp()
         self.write_state(state([mission("A-1", "L1", "running", branch="feat/A-1")],
-                               [lane("L1", ["A-1"], "A-1")], serializeTests=True,
-                               review={"timeoutMin": 30, "selfTag": "🤖 Claude:", "maxRounds": 2, "hookUrl": "https://hook"}))
-        self.posts = []
+                               [lane("L1", ["A-1"], "A-1", thread="worker-1")], maxTests=1, minFreeRamGb=0,
+                               review={"maxRounds": 2}))
 
     def review_json(self, **kw):
         data = {"pr": 14, "sha": HEAD, "triggeredAt": TRIGGER, "round": 0, "handled": [], "declined": {}}
@@ -159,7 +158,7 @@ class Tests(WorkerTest):
 
     def test_port_lease_dead_pid_reclaimed_live_kept(self):
         orig = worker.ports_free
-        worker.ports_free = lambda offset, bases=worker.STACK_BASE_PORTS: True
+        worker.ports_free = lambda offset, bases: True
         self.p("locks").mkdir(parents=True, exist_ok=True)
         try:
             self.p("locks", "ports-100.lock").write_text(f"L9 {clock.iso()} {self.dead_pid()} -", encoding="utf-8")
@@ -177,7 +176,7 @@ class Tests(WorkerTest):
 
     def test_max_tests_uses_second_slot_when_first_busy(self):
         st = state([mission("A-1", "L1", "running", branch="feat/A-1")], [lane("L1", ["A-1"], "A-1")],
-                   maxTests=2, serializeTests=False)
+                   maxTests=2, minFreeRamGb=0)
         self.write_state(st)
         self.p("locks", "tests.lock").write_text("B-9 " + clock.iso(), encoding="utf-8")
         for shell in ("bash", "cmd"):
@@ -199,7 +198,7 @@ class Tests(WorkerTest):
             return Result(0, "ok")
         run.run_watched = spy
         orig_pf = worker.ports_free
-        worker.ports_free = lambda offset, bases=worker.STACK_BASE_PORTS: True
+        worker.ports_free = lambda offset, bases: True
         try:
             code, _ = self.mm("test", "A-1", "--", "x")
         finally:
@@ -208,7 +207,7 @@ class Tests(WorkerTest):
         self.assertEqual(code, 0)
         self.assertEqual(seen["env"], {"MM_LANE": "L1", "MM_TEST_PORT_OFFSET": "100", "MM_TEST_PROJECT": "app-test-l1",
                                        "APP_CI_ROOT": r"X:\app-ci"})
-        self.assertEqual(seen["timeout"], 25 * 60)  # "x" = no emulator → built-in testTimeoutNoEmulatorMin
+        self.assertEqual(seen["timeout"], 25 * 60)  # "x" = no emulator → config testTimeoutMin
         self.assertFalse(seen["lock"])
 
     def test_ci_root_env_overrides_default(self):
@@ -244,12 +243,14 @@ class Tests(WorkerTest):
             self.assertEqual(n(same), same)
 
     def test_isolate_command(self):
-        c, added = worker.isolate_command("pwsh -File ./tests/run_all_tests.ps1 -SkipSlowSuite", 300, "app-test-l2")
+        iso = isolation()
+        c, added = worker.isolate_command("pwsh -File ./tests/run_all_tests.ps1 -SkipSlowSuite", iso, 300, "app-test-l2")
         self.assertEqual(c, "pwsh -File ./tests/run_all_tests.ps1 -SkipSlowSuite -PortOffset 300 -ProjectName app-test-l2")
         self.assertEqual(len(added), 2)
-        c, added = worker.isolate_command("pwsh -File ./tests/run_all_tests.ps1 -portoffset 50 -ProjectName x", 300, "p")
+        c, added = worker.isolate_command("pwsh -File ./tests/run_all_tests.ps1 -portoffset 50 -ProjectName x", iso, 300, "p")
         self.assertEqual(added, [])
-        self.assertEqual(worker.isolate_command("flutter test", 300, "p"), ("flutter test", []))
+        self.assertEqual(worker.isolate_command("flutter test", iso, 300, "p"), ("flutter test", []))
+        self.assertEqual(worker.isolate_command("run_all_tests", None, 300, "p"), ("run_all_tests", []))
 
     def spy_run(self, seen, *argv):
         orig, orig_pf = run.run_watched, worker.ports_free
@@ -258,7 +259,7 @@ class Tests(WorkerTest):
             seen.update(cmd=args[-1], timeout=timeout)
             return Result(0, "ok")
         run.run_watched = spy
-        worker.ports_free = lambda offset, bases=worker.STACK_BASE_PORTS: True
+        worker.ports_free = lambda offset, bases: True
         try:
             return self.mm("test", "A-1", *argv)
         finally:
@@ -267,7 +268,7 @@ class Tests(WorkerTest):
     def test_default_ps1_command_normalized_and_isolated(self):
         st = self.state()
         st["config"].update(testCommand=r".\tests\run_all_tests.ps1 -SkipSlowSuite", minFreeRamGb=0)
-        st["missions"][0]["frontend"] = True  # frontend: no emulator-lane skip injected (see test_emulator)
+        st["missions"][0]["emulator"] = True  # frontend: no emulator-lane skip injected (see test_emulator)
         self.write_state(st)
         seen = {}
         code, out = self.spy_run(seen)
@@ -326,16 +327,16 @@ class Tests(WorkerTest):
         self.assertTrue(worker.free_ram_gb() is None or worker.free_ram_gb() > 0)
 
     def test_lane_project_unique(self):
-        self.assertEqual(len({worker.lane_project(f"L{i}") for i in range(1, 50)}), 49)
-        self.assertEqual(worker.lane_project("L12"), "app-test-l12")
+        self.assertEqual(len({worker.lane_project(isolation(), f"L{i}") for i in range(1, 50)}), 49)
+        self.assertEqual(worker.lane_project(isolation(), "L12"), "app-test-l12")
 
     def lease(self, lane_id):
         from mmlib.paths import Ctx
-        return worker.PortLease(Ctx(self.repo), lane_id)
+        return worker.PortLease(Ctx(self.repo), lane_id, (3000, 5432, 8080), 100)
 
     def test_port_lease_hands_out_distinct_free_offsets_and_releases(self):
         orig = worker.ports_free
-        worker.ports_free = lambda offset, bases=worker.STACK_BASE_PORTS: True
+        worker.ports_free = lambda offset, bases: True
         try:
             a, b = self.lease("L1"), self.lease("L2")
             a.__enter__()
@@ -354,7 +355,7 @@ class Tests(WorkerTest):
 
     def test_port_lease_skips_busy_ports(self):
         orig = worker.ports_free
-        worker.ports_free = lambda offset, bases=worker.STACK_BASE_PORTS: offset >= 300
+        worker.ports_free = lambda offset, bases: offset >= 300
         try:
             a = self.lease("L1")
             a.__enter__()
@@ -366,7 +367,7 @@ class Tests(WorkerTest):
 
     def test_port_lease_takes_over_stale_lock(self):
         orig = worker.ports_free
-        worker.ports_free = lambda offset, bases=worker.STACK_BASE_PORTS: True
+        worker.ports_free = lambda offset, bases: True
         stale = self.p("locks", "ports-100.lock")
         stale.write_text("L9 2026-10-19T10:00:00Z", encoding="utf-8")
         old = stale.stat().st_mtime - 3600
@@ -402,41 +403,122 @@ class WatchedRun(unittest.TestCase):
         self.assertEqual((r.code, r.out.strip()), (0, "7"))
 
 
-class Trigger(WorkerTest):
-    def test_retry_then_ok(self):
-        answers = [(502, "bad"), (200, "ok")]
-        worker._post = lambda url, payload, timeout=30: (self.posts.append(payload), answers.pop(0))[1]
+class Request(WorkerTest):
+    def requested(self, out):
+        line = next(l for l in out.splitlines() if l.startswith("LAUNCH REVIEW "))
+        return json.loads(line[len("LAUNCH REVIEW "):])
+
+    def test_prints_launch_request_and_records_head(self):
         self.fake.on(["git", "rev-parse", "HEAD"], Result(0, HEAD + "\n"))
-        code, out = self.mm("review", "trigger", "A-1", "14")
+        code, out = self.mm("review", "request", "A-1", "14")
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.posts[0]["pr"], 14)
-        self.assertTrue(self.posts[0]["eventsDir"].endswith(".missions/events/L1"))
+        req = self.requested(out)
+        self.assertEqual(req["modelSelection"], {"instanceId": "prov", "model": "review-standard"})
+        ws = req["workspaceStrategy"]
+        self.assertEqual((ws["type"], ws["baseRef"], ws["startFromOrigin"]), ("worktree", "staging", True))
+        self.assertTrue(ws["branch"].startswith("mm/review-a-1-1-"))
+        self.assertIn("no subagents, no delegate_task", req["message"])
+        prompt = self.p("prompts", "A-1.review-1.txt").read_text(encoding="utf-8")
+        self.assertIn('{"threadId": "worker-1", "message": "Reviewer finished round 1 of PR #14.', prompt)
+        self.assertIn(f"Head under review: {HEAD}", prompt)
+        self.assertNotIn("{{", prompt)
+        self.assertIn("Review for: every acceptance criterion", prompt)  # no repo rules file configured
         rv = json.loads(self.p("status", "A-1.review.json").read_text(encoding="utf-8"))
-        self.assertEqual((rv["sha"], rv["triggeredAt"]), (HEAD, "2026-10-19T12:00:00Z"))
+        self.assertEqual((rv["sha"], rv["triggeredAt"], rv["requests"]), (HEAD, "2026-10-19T12:00:00Z", 1))
         self.assertTrue(self.p("status", "A-1.txt").read_text(encoding="utf-8").startswith("in_review"))
-        self.assertNotIn("https://hook", out)
 
-    def test_fails_twice(self):
-        worker._post = lambda *a, **k: (0, "connection refused")
-        code, out = self.mm("review", "trigger", "A-1", "14")
+    def test_level_is_remembered_and_rules_file_named(self):
+        (self.repo / "REVIEW.md").write_text("rules", encoding="utf-8")
+        st = self.state()
+        st["config"]["review"]["instructions"] = "REVIEW.md"
+        self.write_state(st)
+        self.fake.on(["git", "rev-parse", "HEAD"], Result(0, HEAD + "\n"))
+        self.mm("review", "request", "A-1", "14", "--level", "deep")
+        code, out = self.mm("review", "request", "A-1")
+        self.assertEqual(self.requested(out)["modelSelection"]["model"], "review-deep")
+        self.assertIn("REVIEW.md in the repo", self.p("prompts", "A-1.review-2.txt").read_text(encoding="utf-8"))
+
+    def head(self):
+        self.fake.on(["git", "rev-parse", "HEAD"], Result(0, HEAD + "\n"))
+
+    def test_later_round_messages_the_same_reviewer_thread(self):
+        self.head()
+        self.mm("review", "request", "A-1", "14")
+        self.assertEqual(self.mm("review", "record", "A-1", "--thread", "rev-1")[0], 0)
+        code, out = self.mm("review", "request", "A-1")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("LAUNCH", out)
+        line = next(l for l in out.splitlines() if l.startswith("SEND REVIEW "))
+        sent = json.loads(line[len("SEND REVIEW "):])
+        self.assertEqual((sent["threadId"], sent["mode"]), ("rev-1", "auto"))
+        self.assertIn("Round 2 for PR #14", sent["message"])
+
+    def test_level_change_or_flag_launches_a_new_reviewer(self):
+        self.head()
+        self.mm("review", "request", "A-1", "14")
+        self.mm("review", "record", "A-1", "--thread", "rev-1")
+        self.assertIn("LAUNCH REVIEW ", self.mm("review", "request", "A-1", "--level", "deep")[1])
+        self.mm("review", "record", "A-1", "--thread", "rev-2")
+        self.assertIn("LAUNCH REVIEW ", self.mm("review", "request", "A-1", "--new-reviewer")[1])
+
+    def test_shared_isolation_runs_in_the_project_root(self):
+        st = self.state()
+        st["config"]["review"]["isolation"] = "shared"
+        self.write_state(st)
+        self.head()
+        self.assertEqual(self.requested(self.mm("review", "request", "A-1", "14")[1])["workspaceStrategy"], {"type": "root"})
+
+    def test_refuses_when_the_reviewer_could_not_message_back(self):
+        st = self.state()
+        st["lanes"][0]["worker"]["threadId"] = None
+        self.write_state(st)
+        self.head()
+        code, out = self.mm("review", "request", "A-1", "14")
         self.assertEqual(code, 1)
-        self.assertIn("escalate", out)
+        self.assertNotIn("LAUNCH", out)
+
+    def test_report_tells_the_manager_thread(self):
+        code, out = self.mm("report", "A-1", "--status", "failed", "--notes", "n")
+        self.assertEqual(code, 0, out)
+        line = next(l for l in out.splitlines() if l.startswith("SEND MANAGER "))
+        sent = json.loads(line[len("SEND MANAGER "):])
+        self.assertEqual(sent["threadId"], "mgr-1")
+        self.assertIn("mm done A-1", sent["message"])
+
+    def test_level_on_an_unchosen_provider_is_never_requested(self):
+        st = self.state()
+        st["config"]["review"]["levels"]["deep"]["provider"] = "other"
+        self.write_state(st)
+        code, out = self.mm("review", "request", "A-1", "14", "--level", "deep")
+        self.assertEqual(code, 2)
+        self.assertIn("provider other is not in providers", out)
+        self.assertNotIn("LAUNCH", out)
+
+    def test_unknown_level_and_paused_reviews_refuse(self):
+        self.assertEqual(self.mm("review", "request", "A-1", "14", "--level", "huge")[0], 2)
+        self.p("reviews-paused").write_text("", encoding="utf-8")
+        code, out = self.mm("review", "request", "A-1", "14")
+        self.assertEqual(code, 1)
+        self.assertNotIn("LAUNCH", out)
 
 
-class Wait(WorkerTest):
-    def test_event_moved_and_rearm_deadline(self):
-        self.review_json(triggeredAt="2026-10-19T11:50:00Z")
-        code, out = self.mm("review", "wait", "A-1", "--timeout", "20")
-        self.assertIn("REARM 10m since trigger", out)
-        self.review_json(triggeredAt=TRIGGER)
-        code, out = self.mm("review", "wait", "A-1", "--timeout", "20")
-        self.assertIn("DEADLINE 60m", out)
-        ev = self.p("events", "L1", "review-14-x.json")
-        ev.write_text(json.dumps({"type": "review", "pr": 14, "result": "changes", "sha": HEAD}), encoding="utf-8")
-        code, out = self.mm("review", "wait", "A-1")
-        self.assertIn("EVENT review pr=14 result=changes sha=3fa9c21", out)
-        self.assertFalse(ev.exists())
-        self.assertTrue(self.p("events", "L1", "done", "review-14-x.json").exists())
+class WorktreeGuard(WorkerTest):
+    def test_worker_commands_refuse_outside_the_lane_worktree(self):
+        wt = self.worktree("L1")
+        st = self.state()
+        st["lanes"][0]["worktree"] = wt
+        self.write_state(st)
+        for argv in (("test", "A-1", "--", "x"), ("commit", "A-1", "-m", "fix(a): b"), ("rebase", "A-1"),
+                     ("report", "A-1", "--status", "merged"), ("review", "request", "A-1", "14")):
+            code, out = self.mm(*argv)
+            self.assertEqual(code, 2, out)
+            self.assertIn("run this from the lane worktree", out)
+        old = os.getcwd()
+        os.chdir(wt)
+        try:
+            self.assertEqual(self.mm("report", "A-1", "--status", "merged")[0], 0)
+        finally:
+            os.chdir(old)
 
 
 class Check(WorkerTest):
@@ -447,7 +529,7 @@ class Check(WorkerTest):
         bad = ["APPROVED 3fa9c21", "approved 3fa9c21", "Approved with nits", "Approved 3fa9", "LGTM\nApproved 3fa9c21",
                "🤖 Claude: Approved 3fa9c21"]
         self.pr(comments=[comment(b) for b in bad] + [comment("Approved 3fa9c21", at="2026-10-19T10:00:00Z")])
-        self.assertIn("NONE no review since trigger", self.check())
+        self.assertIn("NONE no verdict since the review was requested", self.check())
         self.pr(comments=[comment("Approved 1111111")])
         self.assertIn("old sha 1111111", self.check())
         self.pr(comments=[comment("Approved 3fa9c21\nnice")])
