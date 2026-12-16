@@ -26,6 +26,10 @@ Heartbeats are automatic (jira start, commit, test, review commands).
 Steps below still apply except where these rules differ (no test runs anywhere, no merge, end = awaiting_tests report).
 {{/paused}}
 
+{{#codingSkill}}
+Coding skill: before writing code, read {{codingSkill}} and apply it at level full. It shapes the code, not this process: the goal / AC, the repo rules and the steps below win where they differ, and its level switches and "stop ponytail" do not apply. What it says to end your reply with (skipped, not checked, risks) goes in the report's --notes.
+{{/codingSkill}}
+
 0. `MM jira {{key}} start` (assign if unassigned, label, In Progress; SKIP = no Jira ticket). ERR → run once more, still ERR → keep going, put it in report NOTES.
 1. Implement. Minimal diffs, no unrelated refactors.
    Tests: `MM test {{key}} [--baseline | --compare] [-- <focused command>]`; default command: {{testCommand}}. It takes the shared test lock and any configured isolation, prints PASS/FAIL + failing tests + excerpt (FAIL keeps a full log path). First full run on the fresh branch: --baseline. LOCK line → put it in report NOTES. TIMEOUT (run hung, tree killed) → rerun once; TIMEOUT again → report failed, NOTES = hung step from the log. QUEUED = waiting for a free slot or RAM, normal.

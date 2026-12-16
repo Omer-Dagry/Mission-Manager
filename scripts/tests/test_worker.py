@@ -483,6 +483,19 @@ class Request(WorkerTest):
         self.assertNotIn("skill-catalog", prompt)
         self.assertNotIn("{{", prompt)
 
+    def test_installed_review_companion_is_always_read_once(self):
+        self.skill("../companions", "ponytail-review", "name: ponytail-review\ndescription: Review a change.")
+        path = (self.tmp / "companions" / "ponytail-review" / "SKILL.md").resolve().as_posix()
+        for always in ([], [path]):  # also configured by the repo: still listed once
+            prompt = self.review_prompt(skills={"always": always, "folders": [], "auto": False})
+            self.assertEqual(prompt.count(f"- {path}"), 1, prompt)
+            self.assertIn("Skills used:", prompt)
+
+    def test_no_review_companion_installed_adds_nothing(self):
+        prompt = self.review_prompt(skills={"always": [], "folders": [], "auto": False})
+        self.assertNotIn("ponytail", prompt)
+        self.assertNotIn("Review skills", prompt)
+
     def skill(self, folder, name, front):
         path = self.repo / folder / name / "SKILL.md"
         path.parent.mkdir(parents=True, exist_ok=True)

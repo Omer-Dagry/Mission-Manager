@@ -10,6 +10,8 @@ from .out import UsageError
 
 VERSION = 1
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "config.template.json"
+# Where mission-manager is installed: the optional companion skills are its sibling folders.
+SKILLS_DIR = Path(__file__).resolve().parents[3]
 RESOLVERS = ("flutter-l10n",)
 ISOLATION_KEYS = ("match", "args", "project", "ports", "portStep", "env", "sweepDir")
 EMULATOR_KEYS = ("avd", "serial", "androidSdk", "headless", "memoryMb", "noSnapshot", "gpu", "logOutput",
@@ -75,6 +77,12 @@ def skill_path(repo, entry):
     """A review.skills.always or .folders entry: `~` and absolute paths as they are, anything else relative to the repo."""
     p = Path(os.path.expanduser(entry))
     return p if p.is_absolute() else Path(repo) / p
+
+
+def companion_skill(name):
+    """SKILL.md of a companion skill installed next to mission-manager, or None (not installed: prompts omit it)."""
+    p = SKILLS_DIR / name / "SKILL.md"
+    return p.resolve() if p.is_file() else None
 
 
 def _skills(errs, value, repo):

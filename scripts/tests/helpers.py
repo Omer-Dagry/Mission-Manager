@@ -110,6 +110,8 @@ class MMTest(unittest.TestCase):
                              mock.patch.object(emulator, "spawn_detached", side_effect=AssertionError("real boot"))]
         # t3code: never the real CLI. Default = none, so mm prints the tool call (test_t3 turns it on).
         self._emu_patches.append(mock.patch.object(t3, "find", return_value=None))
+        # Companion skills: never the ones installed on this machine. Tests add their own under self.tmp.
+        self._emu_patches.append(mock.patch.object(C, "SKILLS_DIR", self.tmp / "companions"))
         for p in self._emu_patches:
             p.start()
         run.set_runner(self.fake)
