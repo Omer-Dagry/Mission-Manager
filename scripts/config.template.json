@@ -8,6 +8,7 @@
   "worktreeRoot": "",
   "envFiles": [],
   "cleanDirs": [],
+  "dedupe": false,
   "tools": {"gh": null, "acli": null, "bash": null, "t3": null},
 
   "providers": [],

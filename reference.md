@@ -13,6 +13,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `worktreeRoot` | folder for lane worktrees (relative = from the repo root). `mm config-init` fills `<home>/<repo>/worktrees`; home = `$MM_HOME`, else `<system drive>/mission-manager` (Windows) or `~/mission-manager`. Keep everything mm creates outside the repo under `<home>/<repo>/` (for example `CI` for `testIsolation.env` and `sweepDir` folders). Never a temp folder: `config-check` warns, because cleaners empty those |
 | `envFiles` | untracked files copied into each new worktree (never read) |
 | `cleanDirs` | build output folders, relative to the worktree (e.g. `app/build`), deleted when a mission merges or is parked and the lane worktree is kept. Only git-ignored folders with no tracked files; `[]` = keep everything |
+| `dedupe` | `true` = after each `mm test` run, `duperemove` makes identical blocks across lane worktrees share disk space. Needs Linux, `duperemove` and `worktreeRoot` on btrfs or XFS; a failure is a `WARN` only |
 | `tools` | full paths for `gh`, `acli`, `bash`, `t3`; `null` = on PATH (`t3`: then the desktop app's `~/.t3/bin`). For `bash` on Windows, `null` = the one that ships with git (never the WSL launcher) |
 | `providers` | providers the user chose, by `providerInstanceId`. Asked on every new run; this is the last answer. Every `models.*` and `review.levels.*` entry must use one of them |
 | `models.tiers.<name>` | `{provider, model, options}` for each worker tier; values from `orchestrator_capabilities` (`provider` = `providerInstanceId`) |

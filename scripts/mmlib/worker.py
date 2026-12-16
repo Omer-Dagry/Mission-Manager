@@ -796,6 +796,18 @@ def wait_for_ram(cfg, on_tick):
     return f"RAM still low after {waited // 60}m ({free:.1f} GB free); started anyway"
 
 
+def dedupe_worktrees(ctx):
+    """config.dedupe: after a test run wrote fresh build output, let identical blocks of the lane worktrees share
+    disk space (btrfs/XFS). The kernel compares the bytes itself, so contents never change. Best effort."""
+    cfg = C.load(ctx)
+    if not cfg.get("dedupe"):
+        return
+    root = Path(os.path.abspath(ctx.repo / cfg["worktreeRoot"]))
+    r = run.run(["duperemove", "-dr", "-q", f"--hashfile={ctx.p('dupes.hash')}", root], timeout=600)
+    if not r.ok:
+        emit("WARN", f"dedupe skipped (test result unaffected): {short(r.err or r.out, 160)}")
+
+
 def cmd_test(ctx, args):
     if S.tests_paused(ctx):  # owner switch: delete .missions/tests-paused to re-enable
         args.same_as_baseline = True  # nothing ran: no baseline written, nothing compared, caller not failed
@@ -921,6 +933,7 @@ def cmd_test(ctx, args):
                 lk.__exit__(None, None, None)
         if sweep:
             run.sweep_path_orphans(sweep + os.sep)  # leftover test processes of this lane
+    dedupe_worktrees(ctx)
     text = (r.out or "") + ("\n" + r.err if r.err else "")
     mins = (clock.now() - (run_started or started)).total_seconds() / 60
     queued = ((run_started or started) - started).total_seconds() / 60

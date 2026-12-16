@@ -133,6 +133,8 @@ def validate(cfg, repo=None):
         errs.append("maxTests must be null (unlimited) or a whole number >= 1")
     if not isinstance(cfg["envFiles"], list) or not isinstance(cfg["workerInstructions"], list):
         errs.append("envFiles and workerInstructions must be lists")
+    if not isinstance(cfg.get("dedupe", False), bool):
+        errs.append("dedupe must be true or false")
     dirs = cfg.get("cleanDirs", [])
     if not isinstance(dirs, list) or not all(
             isinstance(d, str) and d.strip("./") and not os.path.isabs(d)
