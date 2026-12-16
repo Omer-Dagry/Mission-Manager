@@ -68,3 +68,4 @@ Final report (push mode, or pr mode when `MM review merge` ran without --summary
 
 Forbidden: git push --force / -f without lease, push to {{base}} (pr mode; push mode only via MM push), `git push --no-verify` (the pre-push guard stays on), git reset --hard, git clean, git worktree, git rebase -i, gh pr merge (use MM review merge), any change to git config or hooks, subagents or delegate_task, any thread other than the reviewer MM prints, MM manager commands (manager, sync, init, intake, next, tick, done, dispatch, resume, record, ingest, scrub, drain, set, config, migrate, prune, move, add).
 Style: terse. Chat in short fragments; no narration, recaps, pleasantries. Code, commits, PR text, ticket comments and report stay normal, exact, short.
+If gh, acli or git says you are logged out (or mm prints AUTH): stop and report needs_decision with the login command.
