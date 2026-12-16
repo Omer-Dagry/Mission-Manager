@@ -727,6 +727,19 @@ def keeps_stack(iso, command):
     return bool(arg) and arg.lower() in command.lower().split()
 
 
+def isolation_env(env):
+    """testIsolation.env over the shell's environment. An exported value wins, except for the toolchain:
+    configured PATH entries go first (every shell exports a PATH) and a configured JAVA_HOME replaces the
+    profile's."""
+    out = {}
+    for k, v in env.items():
+        if k == "PATH":
+            out[k] = os.pathsep.join(dict.fromkeys(p for p in f"{v}{os.pathsep}{os.environ.get(k, '')}".split(os.pathsep) if p))
+        elif k == "JAVA_HOME":
+            out[k] = v
+        else:
+            out[k] = os.environ.get(k) or v
+    return out
 
 
 def isolate_command(command, iso, offset, project):
@@ -843,7 +856,7 @@ def cmd_test(ctx, args):
     lock = TestLock(ctx, args.key, limit) if limit else None
     iso = cfg.get("testIsolation")
     project = lane_project(iso, lane_id) if iso else None
-    extra = {k: os.environ.get(k) or v for k, v in ((iso or {}).get("env") or {}).items()}  # exported value wins
+    extra = isolation_env((iso or {}).get("env") or {})
     sweep = iso["sweepDir"].replace("{project}", project) if iso and iso["sweepDir"] else None
     lease = PortLease(ctx, lane_id, iso["ports"], iso["portStep"]) if iso and iso["ports"] else None
     emu = args.emulator if getattr(args, "emulator", None) is not None else uses_emulator(cfg, command)
