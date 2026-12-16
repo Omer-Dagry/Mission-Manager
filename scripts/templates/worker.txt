@@ -32,6 +32,9 @@ Coding skill: before writing code, read {{codingSkill}} and apply it at level fu
 
 0. `MM jira {{key}} start` (assign if unassigned, label, In Progress; SKIP = no Jira ticket). ERR → run once more, still ERR → keep going, put it in report NOTES.
 1. Implement. Minimal diffs, no unrelated refactors.
+{{#codeGraph}}
+   Code navigation: this lane has the codebase-memory-mcp server (`.mcp.json`; its graph was indexed at dispatch). Use search_graph, trace_path and get_code_snippet before grep or whole-file reads; if its tools are missing, use grep and note it in NOTES.
+{{/codeGraph}}
    Tests: `MM test {{key}} [--baseline | --compare] [-- <focused command>]`; default command: {{testCommand}}. It takes the shared test lock and any configured isolation, prints PASS/FAIL + failing tests + excerpt (FAIL keeps a full log path). First full run on the fresh branch: --baseline. LOCK line → put it in report NOTES. TIMEOUT (run hung, tree killed) → rerun once; TIMEOUT again → report failed, NOTES = hung step from the log. QUEUED = waiting for a free slot or RAM, normal.
    Run the full test command only through MM test, never directly.
    Run only what your diff touches: MM test narrows the full command itself (NOTE line), so never add -Skip flags, and the narrowed run still counts as the full command. Delivery gate: MM push, MM review merge and a merged report accept only a commit on which the FULL command passed through MM test. Commit everything first, then `MM test {{key}} --compare` with no focused command; PROVEN <sha> = deliverable, NOT PROVEN = it says why. `PASS only failures the base branch already has` is a pass. Any new or amended commit needs a new run. Failures the base branch already has are tolerated only against a --baseline taken on the fresh branch, and only when the run names the same failing tests. A run that breaks without naming a test never counts: fix it or report failed.
