@@ -74,6 +74,9 @@ def cmd_pr(ctx, args):
     title = args.title if key in args.title else f"{key}: {args.title}"
     body = args.body if args.body is not None else (open(args.body_file, encoding="utf-8").read() if args.body_file else "")
     tests = args.tests or ""
+    if tests.strip() and S.PAUSED_NOTE not in tests and not re.search(r"(?im)^#{1,6}\s*how verified\b", body):
+        # reviewers read test evidence from this exact section of the description
+        body = (body.rstrip() + "\n\n" if body.strip() else "") + f"## How verified\n\n{tests.strip()}"
     if S.tests_paused(ctx):  # owner paused tests: say so in body + tests comment, never claim a run
         if S.PAUSED_NOTE not in tests:
             tests = (tests.rstrip() + "\n\n" if tests.strip() else "") + S.PAUSED_NOTE
