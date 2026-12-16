@@ -49,6 +49,7 @@
   "ramWaitMaxMin": 20,
   "testIsolation": null,
   "emulator": null,
+  "suiteSelection": null,
   "conflictResolver": null,
 
   "compileCheckHint": null,

@@ -27,6 +27,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `testTimeoutMin` | wall-clock limit of one test run (queue time excluded); `0` = none |
 | `minFreeRamGb`, `ramWaitMaxMin` | wait for free RAM before a run; `0` = off |
 | `testIsolation` | `null`, or the block below: keeps parallel runs from sharing ports and stack names |
+| `suiteSelection` | `null`, or `{script, alwaysFull, neutral, suites: [{skipArg, paths}], waiver}`: on a full non-baseline `mm test`, a suite whose `paths` regex matches no changed file (diff against `origin/<base>`) gets its `skipArg`, if `script` declares that switch. Nothing is skipped when a changed path matches `alwaysFull`. A path matching neither a suite nor `neutral` runs every suite except those with `ownPathsOnly: true` (frontend, emulator). Override: `--all-suites` |
 | `emulator` | `null`, or the block below: one Android emulator machine-wide, owned by `mm` |
 | `conflictResolver` | `null`, or `flutter-l10n` (auto-resolves translation-file-only rebase conflicts) |
 | `compileCheckHint` | the compile-only command workers may run while tests are paused |
@@ -132,7 +133,7 @@ Run inside the lane worktree (refused elsewhere). Full call is in the worker pro
 |---|---|
 | Ticket | `mm jira K start\|review\|done [--pr url]` → `OK` / `SKIP` / `ERR` |
 | Commit | `mm commit K -m "type(scope): desc" [-b body] [--trailer "…"]… [-- paths]` |
-| Tests | `mm test K [--baseline\|--compare] [--emulator\|--no-emulator] [--timeout-min N] [--no-isolate] [-- cmd]` → `PASS` / `FAIL` / `TIMEOUT` / `BASELINE …` / `QUEUED` / `LOCK` |
+| Tests | `mm test K [--baseline\|--compare] [--emulator\|--no-emulator] [--all-suites] [--timeout-min N] [--no-isolate] [-- cmd]` → `PASS` / `FAIL` / `TIMEOUT` / `BASELINE …` / `QUEUED` / `LOCK` |
 | Emulator | `mm emulator ensure [--key K]` |
 | Rebase | `mm rebase K [--reason …] [--no-push]` → rebase, resolver, analyze, tests vs baseline; PR open and head moved → force-with-lease push, comment, new review request. `ESCALATE` on an unresolved conflict |
 | Open PR | `mm pr K --title … (--body … \| --body-file f) --tests "…" [--level L]` → push, PR, tests comment, ticket to review, review request |

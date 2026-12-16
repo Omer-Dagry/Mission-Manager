@@ -87,6 +87,12 @@ def emulator_rule(cfg, m):
     emu = cfg.get("emulator")
     if not emu:
         return ""
+    if cfg.get("suiteSelection"):
+        return ("MM test picks the suites from your diff when it runs the full command: components you did not touch "
+                "(frontend and emulator included) are skipped. Never add -Skip flags yourself. Copy the sentence of "
+                "its NOTE line into the PR body AND the --tests text. If you change something another component "
+                "consumes (an API route, request or response shape), update that component too, so both sets of tests "
+                "run. --all-suites runs everything.")
     if S.needs_emulator(cfg, m):
         return f"This mission needs the emulator stage; never add {emu['skipArg']} to the test command."
     return (f"This mission does not need the emulator stage: never pass --emulator. MM test adds {emu['skipArg']} "

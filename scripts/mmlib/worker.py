@@ -396,6 +396,67 @@ def skip_emulator_lane(cfg, command, mission, forced=None):
     return command
 
 
+def changed_files(base):
+    """Paths the worktree changes against origin/<base> (committed, uncommitted and untracked), or None when that
+    cannot be established: the caller then skips nothing because of the diff."""
+    if not run.run(["git", "fetch", "-q", "origin", base], timeout=120).ok:
+        return None
+    mb = run.run(["git", "merge-base", f"origin/{base}", "HEAD"], timeout=60)
+    if not mb.ok:
+        return None
+    top = run.run(["git", "rev-parse", "--show-toplevel"], timeout=60)
+    diff = run.run(["git", "diff", "--name-only", "--no-renames", mb.out.strip()], timeout=60)
+    new = run.run(["git", "ls-files", "--others", "--exclude-standard", "--full-name", (top.out or "").strip()],
+                  timeout=60)
+    if not (top.ok and diff.ok and new.ok):
+        return None
+    return sorted({l.strip() for l in f"{diff.out}\n{new.out}".splitlines() if l.strip()})
+
+
+def diff_skips(sel, files, script_text):
+    """(skip args, reason): the suites no changed file touches. An unknown or empty diff skips nothing. A path under
+    alwaysFull runs everything. A path no suite claims and that is not neutral runs every suite except those marked
+    ownPathsOnly, which only their own paths ever select. A switch the test script does not declare is never passed."""
+    if not files:
+        return [], "the diff against the base is unknown or empty"
+    hit, unknown = set(), None
+    for f in files:
+        if sel["alwaysFull"] and re.search(sel["alwaysFull"], f):
+            return [], f"{f} affects every suite"
+        claimed = {s["skipArg"] for s in sel["suites"] if re.search(s["paths"], f)}
+        if not claimed and not (sel["neutral"] and re.search(sel["neutral"], f)):
+            unknown = unknown or f
+        hit |= claimed
+    if unknown:
+        hit |= {s["skipArg"] for s in sel["suites"] if not s.get("ownPathsOnly")}
+    why = f"{unknown} belongs to no known suite: all run except those selected by their own paths" if unknown else None
+    return [s["skipArg"] for s in sel["suites"] if s["skipArg"] not in hit and re.search(
+        r"\[switch\]\s*\$" + re.escape(s["skipArg"].lstrip("-")) + r"\b", script_text, re.I)], why
+
+
+def select_suites(cfg, command, mission, base, forced=None):
+    """The full command narrowed to the suites this branch's diff touches. None = diff selection is not possible, so
+    the caller applies the mission-level emulator rule instead."""
+    sel = cfg["suiteSelection"]
+    files = changed_files(base)
+    script = Path(sel["script"])
+    if not files or not script.is_file():
+        return None
+    skips, why = diff_skips(sel, files, read_text(script))
+    if why:
+        emit("NOTE", why)
+    emu = cfg.get("emulator")
+    if emu and (forced is True or mission.get("emulator") is True):
+        skips = [a for a in skips if a != emu["skipArg"]]
+    skips = [a for a in skips if a.lower() not in command.lower().split()]
+    if skips:
+        command += " " + " ".join(skips)
+        names = ", ".join(a.replace("-Skip", "", 1) for a in skips)
+        emit("NOTE", f"suites not touched by this diff are skipped: put this exact sentence in the PR body AND the "
+                     f"--tests text: \"{sel['waiver']}: {names}\" (override: --all-suites)")
+    return command
+
+
 def test_timeout_min(cfg, emulator_run, override=None):
     """Minutes, or None = no limit: --timeout-min, else emulator.timeoutMin / testTimeoutMin. 0 = no limit."""
     v = override
@@ -746,7 +807,13 @@ def cmd_test(ctx, args):
     if normalized != command:
         emit("NOTE", f"command normalized for bash: {normalized}")
         command = normalized
-    command = skip_emulator_lane(st["config"], command, m, getattr(args, "emulator", None))
+    forced = getattr(args, "emulator", None)
+    if not getattr(args, "all_suites", False):
+        narrowed = None
+        # A baseline is never narrowed by the diff: a suite it did not run would later look like a new failure.
+        if full and not args.baseline and st["config"].get("suiteSelection"):
+            narrowed = select_suites(st["config"], command, m, m.get("base") or st["config"]["baseBranch"], forced)
+        command = narrowed if narrowed is not None else skip_emulator_lane(st["config"], command, m, forced)
     write_hb(ctx, args.key, "testing")
     log = ctx.p("logs", f"{args.key}-test-{clock.stamp()}.log")
     started = clock.now()
