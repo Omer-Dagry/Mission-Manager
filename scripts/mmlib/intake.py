@@ -64,24 +64,28 @@ def adf_text(node, depth=0):
     return inner
 
 
-def category(fields):
-    return (((fields or {}).get("status") or {}).get("statusCategory") or {}).get("key", "")
+def category(fields, finished=None):
+    """Jira status category key; the configured done status (config.jira.statuses.done) counts as done."""
+    status = (fields or {}).get("status") or {}
+    if finished and status.get("name") == finished:
+        return "done"
+    return (status.get("statusCategory") or {}).get("key", "")
 
 
 # ---------- ticket → record ----------
 
-def read_ticket(key):
+def read_ticket(key, finished=None):
     f = acli_json(["view", key, "--fields", FIELDS]).get("fields") or {}
     links, blockers = set(), set()
     for l in f.get("issuelinks") or []:
         blocks = "block" in json.dumps(l.get("type") or {}).lower()
         if "inwardIssue" in l:
             other = l["inwardIssue"]
-            (blockers if blocks else links).add((other["key"], category(other.get("fields"))))
+            (blockers if blocks else links).add((other["key"], category(other.get("fields"), finished)))
         elif "outwardIssue" in l:
             other = l["outwardIssue"]
             if not blocks:
-                links.add((other["key"], category(other.get("fields"))))
+                links.add((other["key"], category(other.get("fields"), finished)))
     parent = f.get("parent") or {}
     is_sub = bool((f.get("issuetype") or {}).get("subtask"))
     return {"key": key, "title": f.get("summary") or "", "goal": adf_text(f.get("description")).strip(),
@@ -264,7 +268,8 @@ def cmd_intake(ctx, args):
         st = S.load(ctx)
         taken = {m["id"] for m in st.get("missions", [])} | S.done_keys(st) | S.archived_ids(ctx)
     keys = [k for k in dict.fromkeys(keys) if k not in taken]
-    tickets = {k: read_ticket(k) for k in keys}
+    finished = (cfg["jira"].get("statuses") or {}).get("done")
+    tickets = {k: read_ticket(k, finished) for k in keys}
 
     done, skipped = set(), {}
     for t in tickets.values():
