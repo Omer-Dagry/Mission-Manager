@@ -174,6 +174,9 @@ def validate(cfg, repo=None):
         if cfg["jira"]["doneOnMerge"] not in ("worker", "manager", "automation"):
             errs.append("jira.doneOnMerge must be worker | manager | automation")
     _section(errs, "testIsolation", cfg["testIsolation"], ISOLATION_KEYS)
+    keep = (cfg["testIsolation"] or {}).get("keepStackArg") if isinstance(cfg["testIsolation"], dict) else None
+    if keep is not None and not (isinstance(keep, str) and keep):
+        errs.append("testIsolation.keepStackArg must be null or the test command's switch that keeps the stack up")
     if _section(errs, "emulator", cfg["emulator"], EMULATOR_KEYS):
         emu = cfg["emulator"]
         if emu["memoryMb"] is not None and not whole(emu["memoryMb"]):

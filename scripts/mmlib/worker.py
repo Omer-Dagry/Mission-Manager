@@ -17,7 +17,7 @@ from . import config as C
 from .watch import own_scope
 from . import state as S
 from .fsio import dump_json, load_json, read_text, write_atomic
-from .manager import fwd
+from .manager import compose_down, fwd, lane_project
 from .out import MMError, UsageError, emit, short, sub
 
 PHASES = ("implementing", "testing", "committing", "in_review", "fixing", "merging")
@@ -697,11 +697,6 @@ class PortLease:
         self.path = None
 
 
-def lane_project(iso, lane_id):
-    """testIsolation.project with {lane} filled: L1 -> e.g. app-test-l1."""
-    return iso["project"].replace("{lane}", re.sub(r"[^a-z0-9_-]", "-", (lane_id or "L0").lower()))
-
-
 _PS1_RE = re.compile(r"""^\s*(?:&\s*)?(["']?)([^\s"']+\.ps1)\1(\s.*)?$""", re.I | re.S)
 _PWSH_FILE_RE = re.compile(r"""^(\s*(?:pwsh|powershell)(?:\.exe)?\s(?:.*?\s)?-File\s+)(["']?)([^\s"']+)\2(.*)$""", re.I | re.S)
 
@@ -718,6 +713,14 @@ def normalize_command(command):
     if m and "\\" in m.group(3):
         return f"{m.group(1)}{m.group(3).replace(chr(92), '/')}{m.group(4)}"
     return command
+
+
+def keeps_stack(iso, command):
+    """True when the command asks the test script to leave its stack up (testIsolation.keepStackArg)."""
+    arg = (iso or {}).get("keepStackArg")
+    return bool(arg) and arg.lower() in command.lower().split()
+
+
 
 
 def isolate_command(command, iso, offset, project):
@@ -926,6 +929,8 @@ def cmd_test(ctx, args):
     tail = f" ({mins:.0f}m" + (f", queued {queued:.0f}m" if queued >= 1 else "") + ")" + (
         f" — {' | '.join(summary)}" if summary else "")
     if getattr(r, "timed_out", False):
+        if project and not keeps_stack(iso, command):  # the killed script never reached its own teardown
+            compose_down(ctx, project)
         if full:
             proof.forget(ctx, before["sha"])
         write_atomic(log, f"$ {command}\n{text}")
