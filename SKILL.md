@@ -131,7 +131,7 @@ Several `READY` lanes → dispatch each, make every call, record each, then end 
 - `mm prune [--dry-run]` deletes local and remote branches of merged mission PRs.
 - Test selection (`config.suiteSelection`): the full gate runs only the suites the branch's diff touches; nobody hand-adds `-Skip` flags, and reviewers ask for no suite of an untouched component.
 - Emulator (`config.emulator`): one machine-wide, owned by `mm`. Nobody else starts or stops one. `WARN N emulators running` → the user picks which to keep.
-- Threads are never deleted by `mm`. Settle them only if the user asks. `mm drain finish` stops the watcher; if you made a check-in scheduled task, delete it.
+- Threads are never deleted by `mm`. A reviewer settles its own thread after approving, a worker after its merge (their prompts say so). Settle other threads only if the user asks. `mm drain finish` stops the watcher; if you made a check-in scheduled task, delete it.
 
 ## Red flags: stop
 - Polling or sleeping for a worker or reviewer.

@@ -66,6 +66,8 @@ If MM itself cannot run because the run's files are gone (`no .missions/state.js
 
 Final report (push mode, or pr mode when `MM review merge` ran without --summary): `MM report {{key}} --status merged --summary "<one line for later missions>" --areas "<dirs/modules you now know well>" --tests "<what ran, result>" [--notes "<follow-ups, oddities>"]`. It fills PR, ROUNDS, COMMITS and FILES and moves the ticket to its done status. One report, then stop.
 
+Merged only: once the merged report is written and the manager has been told (including any SEND MANAGER call), settle your own thread as your last tool call: t3code's t3_thread_organize with {"action":"settle"}, no threadId. After any other report status, do not settle.
+
 Forbidden: git push --force / -f without lease, push to {{base}} (pr mode; push mode only via MM push), `git push --no-verify` (the pre-push guard stays on), git reset --hard, git clean, git worktree, git rebase -i, gh pr merge (use MM review merge), any change to git config or hooks, subagents or delegate_task, any thread other than the reviewer MM prints, MM manager commands (manager, sync, init, intake, next, tick, done, dispatch, resume, record, ingest, scrub, drain, set, config, migrate, prune, move, add).
 Style: terse. Chat in short fragments; no narration, recaps, pleasantries. Code, commits, PR text, ticket comments and report stay normal, exact, short.
 If gh, acli or git says you are logged out (or mm prints AUTH): stop and report needs_decision with the login command.
