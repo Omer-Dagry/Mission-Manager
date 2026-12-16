@@ -9,18 +9,18 @@ from mmlib.run import Result
 
 CFG = base_config()
 ADB = emulator.adb_exe(CFG)
-OURS = [[900, 1000.0]]
+OURS = "boot-a"
 
 
 class Idle(MMTest):
     def setUp(self):
         super().setUp()
         self.write_state(state([mission("A-1", "L1", "running")], [lane("L1", ["A-1"], "A-1")]))
-        self.live = list(OURS)
+        self.live = OURS  # boot id of the online emulator; None = not listed
+        self.adb_ok = True
         self.driven = False
         self.started = []
         self.patches = [
-            mock.patch.object(emulator, "qemu_identities", lambda: list(self.live)),
             mock.patch.object(worker, "own_scope", lambda: []),
             mock.patch.object(emulator, "device_driven", lambda table=None: self.driven),
             mock.patch.object(emulator, "spawn_detached", lambda args, log_path=None: self.started.append(args) or 1),
@@ -28,6 +28,9 @@ class Idle(MMTest):
         for p in self.patches:
             p.start()
         self.fake.on([ADB, "-s", "emulator-5554", "emu", "kill"], self.killed)
+        self.fake.on([ADB, "devices"], lambda a, cwd: Result(0 if self.adb_ok else 1, "List of devices attached\n"
+                     + ("emulator-5554\tdevice\n" if self.live else "")))
+        self.fake.on([ADB, "-s", "emulator-5554", "shell"], lambda a, cwd: Result(0, f"{self.live}\n"))
         self.ctx = self.make_ctx()
         self.p("locks").mkdir(parents=True, exist_ok=True)
 
@@ -47,18 +50,18 @@ class Idle(MMTest):
         return captured["ctx"]
 
     def killed(self, args, cwd):
-        self.live = []
+        self.live = None
         return Result(0, "OK")
 
     def own(self, idle_min):
-        dump_json(worker.owned_path(self.ctx), {"serial": "emulator-5554", "qemu": OURS})
+        dump_json(worker.owned_path(self.ctx), {"serial": "emulator-5554", "bootId": OURS})
         worker.last_use_path(self.ctx).write_text(clock.iso(NOW - timedelta(minutes=idle_min)), encoding="utf-8")
 
     def step(self):
         return worker.reap_step(self.ctx, CFG)
 
     def kills(self):
-        return self.fake.called(ADB)
+        return [c for c in self.fake.calls if c[-2:] == ["emu", "kill"]]
 
     def assert_locks_free(self):
         for name in ("emulator.lock", "emulator-boot.lock"):
@@ -99,7 +102,7 @@ class Idle(MMTest):
     def test_emulator_mm_did_not_boot_is_never_closed(self):
         self.assertEqual(self.step(), "gone")  # no marker
         self.own(idle_min=60)
-        self.live = [[901, 2000.0]]  # ours exited, someone else's runs
+        self.live = "boot-b"  # ours exited, someone else's runs
         self.assertEqual(self.step(), "gone")
         self.assertEqual(self.kills(), [])
         self.assertFalse(worker.owned_path(self.ctx).exists())
@@ -113,6 +116,13 @@ class Idle(MMTest):
             worker.ensure_emulator(self.ctx, CFG, "A-1")
         self.assertTrue(worker.owned_path(self.ctx).exists())
         self.assertEqual(self.started[-1][-2:], ["emulator", "reap"])
+
+    def test_adb_hiccup_keeps_the_marker(self):
+        self.own(idle_min=60)
+        self.adb_ok = False
+        self.assertEqual(self.step(), "busy")
+        self.assertTrue(worker.owned_path(self.ctx).exists())
+        self.assertEqual(self.kills(), [])
 
     def test_disabled_by_config(self):
         self.own(idle_min=60)

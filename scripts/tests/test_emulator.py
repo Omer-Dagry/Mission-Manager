@@ -181,6 +181,12 @@ class FrontendWaiver(EmulatorTest):
 
 
 class Ensure(EmulatorTest):
+    def setUp(self):
+        super().setUp()
+        reaper = mock.patch.object(worker, "start_reaper")  # covered by test_emulator_idle
+        reaper.start()
+        self.addCleanup(reaper.stop)
+
     def test_idempotent_when_device_online(self):
         for _ in range(2):
             code, out = self.mm("emulator", "ensure")
