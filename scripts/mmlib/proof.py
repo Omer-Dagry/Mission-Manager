@@ -65,7 +65,7 @@ def baseline_info(before):
     return {"sha": before["sha"], "clean": not changed_during_run(before)}
 
 
-def tolerated(ctx, key, base_branch, code, names):
+def tolerated(ctx, key, base_branch, code, names, stopped_early=False):
     """(True, None) when a failing run fails only the way the unchanged base branch does, else (False, why)."""
     base_path = ctx.p("status", f"{key}.baseline.json")
     if not base_path.exists():
@@ -73,6 +73,8 @@ def tolerated(ctx, key, base_branch, code, names):
     base = load_json(base_path)
     if not names:
         return False, "the run failed without naming a failing test (the run itself broke)"
+    if stopped_early:  # config.testStoppedEarlyRegex matched the output
+        return False, "the run stopped early, so later stages never ran: nothing excuses that"
     new = sorted(set(names) - set(base.get("failing", [])))
     if new:
         return False, f"new failures: {', '.join(new[:5])}"

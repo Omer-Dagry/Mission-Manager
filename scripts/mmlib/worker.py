@@ -97,6 +97,12 @@ NAME_PATTERNS = [re.compile(r"^(?:FAIL|ERROR): (\S+ \([\w.]+\))"),  # unittest: 
                  re.compile(r"^FAIL(?:ED)?:? (?!\()(\S+)")]     # generic; "FAILED (failures=2)" is a count
 
 
+def stopped_early(cfg, text):
+    """True when the output says the test script gave up before running every stage."""
+    marker = cfg.get("testStoppedEarlyRegex")
+    return bool(marker and re.search(marker, text, re.M))
+
+
 def failing_names(text):
     names = []
     for line in text.splitlines():
@@ -950,7 +956,8 @@ def cmd_test(ctx, args):
         emit("BASELINE", verdict + (f"; now passing: {', '.join(fixed[:10])}" if fixed else ""))
     ok, why = r.code == 0, None
     if not ok and args.compare:
-        ok, why = proof.tolerated(ctx, args.key, m.get("base") or cfg["baseBranch"], r.code, names)
+        ok, why = proof.tolerated(ctx, args.key, m.get("base") or cfg["baseBranch"], r.code, names,
+                                  stopped_early(cfg, text))
         args.same_as_baseline = ok  # lets mm rebase continue past failures the base branch already has
     if full:
         moved = proof.changed_during_run(before)
