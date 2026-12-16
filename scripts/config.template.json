@@ -7,6 +7,7 @@
   "checkInSeconds": 30,
   "worktreeRoot": "",
   "envFiles": [],
+  "cleanDirs": [],
   "tools": {"gh": null, "acli": null, "bash": null, "t3": null},
 
   "providers": [],
