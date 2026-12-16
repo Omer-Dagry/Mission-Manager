@@ -21,6 +21,7 @@ class Result:
 
 
 _runner = None
+_observer = None
 _tools = {}
 
 
@@ -34,6 +35,12 @@ def set_runner(fn):
     """fn(args: list[str], cwd[, input]) -> Result. None restores real subprocess calls."""
     global _runner
     _runner = fn
+
+
+def set_observer(fn):
+    """fn(args, result) after every run(); None turns it off."""
+    global _observer
+    _observer = fn
 
 
 def _is_wsl_launcher(path):
@@ -67,6 +74,16 @@ def tool(name):
 
 def run(args, cwd=None, timeout=120, input=None):
     args = [str(a) for a in args]
+    result = _run(args, cwd, timeout, input)
+    if _observer is not None:
+        try:
+            _observer(args, result)
+        except Exception:  # noticing a logout must never break the command being watched
+            pass
+    return result
+
+
+def _run(args, cwd, timeout, input):
     if _runner is not None:
         where = str(cwd) if cwd else None
         return _runner(args, where) if input is None else _runner(args, where, input)

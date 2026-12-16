@@ -15,7 +15,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from . import clock, emulator, t3, threads
+from . import auth, clock, emulator, t3, threads
 from . import config as C
 from . import state as S
 from .fsio import FileLock, dump_json, load_json
@@ -149,10 +149,34 @@ def tick(ctx):
 
     told = {mark: v for mark, v in told.items() if mark in current or mark.split()[1] in unknown}
     updated = {"sighted": sorted(current), "told": told}
+    try:
+        logins = tell_logins(manager_thread, memory.get("auth", {}), manager_busy, now)
+    except Exception as e:  # the findings memory below must still be saved
+        log(f"login check failed: {type(e).__name__}: {e}")
+        logins = memory.get("auth", {})
+    if logins:
+        updated["auth"] = logins
     if updated != memory:
         dump_json(memory_path, updated)
     fresh = any(mark not in sighted for mark in current)
     return min(CONFIRM_SEC, interval) if fresh else interval
+
+
+def tell_logins(manager_thread, told, manager_busy, now):
+    """A logged-out tool is one message to the manager, repeated hourly until a probe shows it works again."""
+    told = {tool: last for tool, last in told.items() if tool in auth.marked()}
+    due = [tool for tool in auth.pending()
+           if not told.get(tool) or (now - clock.parse_iso(told[tool])).total_seconds() >= REMIND_MIN * 60]
+    if due and not manager_busy:
+        text = MESSAGE + "\n".join(f"- AUTH {auth.line(tool)}" for tool in due)
+        try:
+            t3.send(manager_thread, text)
+        except t3.Failed as e:
+            log(f"could not message {manager_thread}: {e}")
+        else:
+            told.update({tool: clock.iso() for tool in due})
+            log(f"messaged {manager_thread}: AUTH {' '.join(due)}")
+    return told
 
 
 # ---------- lifetime ----------

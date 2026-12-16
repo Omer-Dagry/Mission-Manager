@@ -14,7 +14,7 @@ Needs t3code's `orchestrator_capabilities`, `t3_thread_launch`, `t3_thread_send`
 **State file = only truth.** All reads and writes go through `mm`. Never read, parse or edit `state.json` or reports by hand.
 **Everything about the repo comes from `<repo>/.missions/config.json`.** Never hardcode or guess a value that belongs there.
 
-**`mm`** = `<python 3.11+> "<this skill's folder>/scripts/mm.py"`. Find the interpreter once and reuse the full command (PowerShell: prefix `&`). Run it from the repo. Output = tagged lines (`OK REPORT DELEGATE SEND ASK TODO WARN ERR`). Act on every `TODO` and `ASK`. `--dry-run` on mutating commands. Commands and config: `reference.md`.
+**`mm`** = `<python 3.11+> "<this skill's folder>/scripts/mm.py"`. Find the interpreter once and reuse the full command (PowerShell: prefix `&`). Run it from the repo. Output = tagged lines (`OK REPORT DELEGATE SEND ASK TODO AUTH WARN ERR`). Act on every `TODO` and `ASK`. `AUTH` = a tool is logged out: tell the user at once with the command it names, never filter the line out; after the login, redo what failed meanwhile (tracker statuses of every mission since the line's first sighting). `--dry-run` on mutating commands. Commands and config: `reference.md`.
 
 **Run the manager in the project's root checkout.** `mm` refuses manager commands inside a git worktree, including a t3code thread that got its own worktree. If that is where you are, tell the user to start the manager thread on the project root.
 

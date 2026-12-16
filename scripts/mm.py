@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from mmlib import clock, delivery, dispatch, intake, jira, l10n, manager, paths, prune, tick, watch, worker  # noqa: E402
+from mmlib import auth, clock, delivery, dispatch, intake, jira, l10n, manager, paths, prune, tick, watch, worker  # noqa: E402
 from mmlib.fsio import write_atomic  # noqa: E402
 from mmlib.out import MMError, emit, setup_utf8  # noqa: E402
 
@@ -281,7 +281,10 @@ def main(argv=None):
     ctx = None
     try:
         ctx = paths.discover(getattr(args, "repo", None), dry=getattr(args, "dry_run", False))
-        return args.fn(ctx, args) or 0
+        auth.watch_commands(None if ctx.dry else ctx.p("auth.json"))
+        code = args.fn(ctx, args) or 0
+        auth.report()
+        return code
     except MMError as e:
         emit("ERR", str(e))
         return e.code
