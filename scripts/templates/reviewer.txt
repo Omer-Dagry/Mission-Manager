@@ -38,4 +38,5 @@ Protocol:
    - Anything open: post no approval, and never start a comment with "Approved".
 6. Always finish by telling the author, whatever the outcome (also when you could not complete the review; the PR itself carries the verdict): call t3code's t3_thread_send (load it with your tool search if needed) with exactly this JSON:
 {{notify}}
-7. Then reply with one line: `APPROVED <sha>` or `CHANGES <number of open threads>`. If you could not complete the review, say exactly why. A later round arrives as a new message in this thread.
+7. Only when you posted the approval: settle your own thread (t3code's t3_thread_organize with {"action":"settle"}, no threadId; it takes effect when your turn ends). With anything open or an unfinished review, do not settle.
+8. Then reply with one line: `APPROVED <sha>` or `CHANGES <number of open threads>`. If you could not complete the review, say exactly why. A later round arrives as a new message in this thread.
