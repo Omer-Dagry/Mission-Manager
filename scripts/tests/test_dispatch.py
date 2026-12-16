@@ -300,6 +300,29 @@ class Bash(unittest.TestCase):
         self.assertEqual(run.tool("bash"), "X:/custom/bash.exe")
 
 
+class WorkerCompanion(MMTest):
+    def prompt(self):
+        st = state([mission("A-1", "L1")], [lane("L1", ["A-1"])])
+        self.write_state(st)
+        st = self.state()
+        return dispatch.build_prompt(mock.Mock(repo=self.repo, p=self.p), st, st["missions"][0], st["lanes"][0], "new")[0]
+
+    def test_installed_coding_skill_is_given_to_the_worker(self):
+        path = self.tmp / "companions" / "ponytail" / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("lazy", encoding="utf-8")
+        prompt = self.prompt()
+        self.assertIn(f"read {path.resolve().as_posix()} ", prompt)
+        self.assertIn("level full", prompt)
+        self.assertNotIn("{{", prompt)
+
+    def test_without_it_the_prompt_says_nothing(self):
+        prompt = self.prompt()
+        self.assertNotIn("ponytail", prompt)
+        self.assertNotIn("Coding skill", prompt)
+        self.assertNotIn("{{", prompt)
+
+
 class Template(unittest.TestCase):
     def test_render_blocks(self):
         t = "a\n{{#pr}}\nP {{x}}\n{{/pr}}\n{{#push}}\nU\n{{/push}}\n{{#paused}}\nZ\n{{/paused}}\n"

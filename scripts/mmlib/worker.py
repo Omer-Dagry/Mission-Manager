@@ -1053,7 +1053,10 @@ def do_request(ctx, key, pr, level=None, new_reviewer=False):
     number = rv.get("requests", 0) + 1
     rules = review.get("instructions")
     skills = review["skills"]
-    listed = "\n".join(f"- {fwd(C.skill_path(ctx.repo, s).resolve())}" for s in skills["always"])
+    companion = C.companion_skill("ponytail-review")
+    if companion:
+        skills = {**skills, "always": [*skills["always"], str(companion)]}
+    listed = "\n".join(dict.fromkeys(f"- {fwd(C.skill_path(ctx.repo, s).resolve())}" for s in skills["always"]))
     catalog = ""
     if skills["auto"]:
         listing = skill_catalog(ctx.repo, skills, rules)

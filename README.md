@@ -14,6 +14,8 @@ Put this folder where your agents look for skills, as `mission-manager`. For exa
 
 Each repository needs its own `.missions/config.json` (`mm config-init`).
 
+Optional: install [ponytail](https://github.com/DietrichGebert/ponytail)'s `skills/ponytail` and `skills/ponytail-review` folders next to this one. Workers then code with the first, reviewers review with the second.
+
 ## Tests
 ```
 cd scripts
