@@ -361,7 +361,7 @@ def ensure_emulator(ctx, cfg, who, on_tick=None):
     with boot:
         serial, how = emulator.ensure(cfg, on_tick=tick, log_path=ctx.p("logs", f"emulator-{clock.stamp()}.log"))
         if how == "booted":
-            record_owned_emulator(ctx, serial)
+            record_owned_emulator(ctx, cfg, serial)
         touch_emulator_use(ctx)
     start_reaper(ctx, cfg)
     return serial, how
@@ -380,11 +380,13 @@ def last_use_path(ctx):
     return ctx.p("locks", "emulator-lastuse.txt")
 
 
-def record_owned_emulator(ctx, serial):
-    """Remember the emulator mm just booted (ensure refuses to boot beside another one, so every qemu is ours)."""
-    ids = emulator.qemu_identities()
-    if ids:
-        dump_json(owned_path(ctx), {"serial": serial, "qemu": ids})
+def record_owned_emulator(ctx, cfg, serial):
+    """Remember the emulator mm just booted, so that only that one boot is ever closed."""
+    current = emulator.boot_id(cfg, serial)
+    if current:
+        dump_json(owned_path(ctx), {"serial": serial, "bootId": current})
+    else:
+        emit("WARN", f"boot id of {serial} unreadable: mm will not close it when idle")
 
 
 def touch_emulator_use(ctx):
@@ -417,10 +419,10 @@ def reap_step(ctx, cfg):
         owned = load_json(owned_path(ctx))
     except (OSError, ValueError, MMError):
         return "gone"
-    live = emulator.qemu_identities()
-    if live is None:
-        return "busy"
-    if not any(q in owned.get("qemu", []) for q in live):
+    state = emulator.owned_state(cfg, owned)
+    if state is None:
+        return "busy"  # an adb hiccup must not drop the marker
+    if state == "gone":
         owned_path(ctx).unlink(missing_ok=True)  # ours exited; whatever runs now was not booted by mm
         return "gone"
     # Holding both locks while judging and closing: no gate or `ensure` can start on a closing emulator.
@@ -453,8 +455,7 @@ def reap_step(ctx, cfg):
             clock.sleep(5)
             gate.touch()
             boot.touch()
-            now_live = emulator.qemu_identities()
-            if now_live is not None and not any(q in owned["qemu"] for q in now_live):
+            if emulator.owned_state(cfg, owned) == "gone":
                 break
         owned_path(ctx).unlink(missing_ok=True)
         emit("OK", f"closed idle emulator {owned['serial']} (unused for {idle_close_min(cfg):g}m)")

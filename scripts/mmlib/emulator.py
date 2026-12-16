@@ -212,10 +212,24 @@ _DRIVER_RE = re.compile(
 _LOGCAT_RE = re.compile(r"""\badb(?:\.exe)?["']?\s+(?:-s\s+\S+\s+)?(?:shell\s+(?:-x\s+)?)?logcat\b""", re.IGNORECASE)
 
 
-def qemu_identities():
-    """[[pid, started]] of running qemu-system* processes, or None when the process table is unreadable."""
-    procs = emulator_processes()
-    return None if procs is None else [[p.pid, p.started] for p in procs if p.qemu]
+# The booted emulator is identified through adb, not the process table: an emulator on a Windows host is not in WSL's.
+def boot_id(cfg, serial):
+    """The guest kernel's boot id (new on every boot), or None when adb cannot read it."""
+    r = run.run([adb_exe(cfg), "-s", serial, "shell", "cat", "/proc/sys/kernel/random/boot_id"], timeout=30)
+    return ((r.out or "").strip() or None) if r.ok else None
+
+
+def owned_state(cfg, owned):
+    """"ours" | "gone" (not listed, or rebooted) | None when adb cannot tell right now."""
+    r = run.run([adb_exe(cfg), "devices"], timeout=30)
+    if not r.ok:
+        return None
+    if not any(l.split()[:1] == [owned.get("serial")] for l in (r.out or "").splitlines()):
+        return "gone"
+    current = boot_id(cfg, owned["serial"])
+    if current is None:
+        return None
+    return "ours" if current == owned.get("bootId") else "gone"
 
 
 def device_driven(table=None):
