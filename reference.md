@@ -28,6 +28,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
 | `minFreeRamGb`, `ramWaitMaxMin` | wait for free RAM before a run; `0` = off |
 | `testIsolation` | `null`, or the block below: keeps parallel runs from sharing ports and stack names |
 | `suiteSelection` | `null`, or `{script, alwaysFull, neutral, suites: [{skipArg, paths}], waiver}`: on a full non-baseline `mm test`, a suite whose `paths` regex matches no changed file (diff against `origin/<base>`) gets its `skipArg`, if `script` declares that switch. Nothing is skipped when a changed path matches `alwaysFull`. A path matching neither a suite nor `neutral` runs every suite except those with `ownPathsOnly: true` (frontend, emulator). Override: `--all-suites` |
+| `testStoppedEarlyRegex` | optional, `null` = off. A line of test output matching it (multiline regex) means the script gave up before running every stage: a baseline then excuses nothing |
 | `emulator` | `null`, or the block below: one Android emulator machine-wide, owned by `mm` |
 | `conflictResolver` | `null`, or `flutter-l10n` (auto-resolves translation-file-only rebase conflicts) |
 | `compileCheckHint` | the compile-only command workers may run while tests are paused |

@@ -50,6 +50,7 @@
   "testIsolation": null,
   "emulator": null,
   "suiteSelection": null,
+  "testStoppedEarlyRegex": null,
   "conflictResolver": null,
 
   "compileCheckHint": null,

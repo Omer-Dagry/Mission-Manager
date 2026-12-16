@@ -65,6 +65,13 @@ class Tests(WorkerTest):
             self.mm("test", "A-1")
             pick.assert_called_once()
 
+    def test_stop_early_and_keep_stack_come_from_config(self):
+        cfg = {"testStoppedEarlyRegex": "^GAVE UP"}
+        self.assertTrue(worker.stopped_early(cfg, "a\nGAVE UP: build\n"))
+        self.assertFalse(worker.stopped_early({}, "GAVE UP"))
+        self.assertTrue(worker.keeps_stack({"keepStackArg": "--keep"}, "run --Keep"))
+        self.assertFalse(worker.keeps_stack({}, "run --keep"))
+
     def test_pass_no_log(self):
         self.fake.on(["bash"], Result(0, "Passed!  - Failed: 0, Passed: 412\n"))
         self.fake.on(["cmd"], Result(0, "Passed!  - Failed: 0, Passed: 412\n"))

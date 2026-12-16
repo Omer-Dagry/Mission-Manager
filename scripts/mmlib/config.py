@@ -112,7 +112,7 @@ def _section(errs, name, value, keys):
 
 def validate(cfg, repo=None):
     """Return a list of problems; empty = usable."""
-    cfg = {"suiteSelection": None, **cfg}  # optional: configs written before it stay valid
+    cfg = {"suiteSelection": None, "testStoppedEarlyRegex": None, **cfg}  # optional: configs written before it stay valid
     if isinstance(cfg.get("emulator"), dict):
         cfg["emulator"] = {"device": None, **cfg["emulator"]}  # optional too
     errs = [f"{k} missing" for k in template() if k not in cfg]
@@ -177,6 +177,10 @@ def validate(cfg, repo=None):
     keep = (cfg["testIsolation"] or {}).get("keepStackArg") if isinstance(cfg["testIsolation"], dict) else None
     if keep is not None and not (isinstance(keep, str) and keep):
         errs.append("testIsolation.keepStackArg must be null or the test command's switch that keeps the stack up")
+    try:
+        re.compile(cfg["testStoppedEarlyRegex"] or "")
+    except (re.error, TypeError) as e:
+        errs.append(f"testStoppedEarlyRegex: bad regex: {e}")
     if _section(errs, "emulator", cfg["emulator"], EMULATOR_KEYS):
         emu = cfg["emulator"]
         if emu["memoryMb"] is not None and not whole(emu["memoryMb"]):
