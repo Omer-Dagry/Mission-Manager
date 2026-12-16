@@ -71,7 +71,7 @@ class TestLocking(EmulatorTest):
             self.assertNotIn("ANDROID_SERIAL", seen["env"])
             self.assertEqual(self.fake.called(ADB), [], argv)
 
-    def test_emulator_lock_taken_before_test_slot_and_ensure_inside_it(self):
+    def test_busy_emulator_holds_no_slot_and_ensure_runs_with_both(self):
         lock = self.p("locks", "emulator.lock")
         lock.write_text(f"B-9 2026-10-19T11:59:00Z {worker.self_token()}", encoding="utf-8")  # live holder
         order = []
@@ -87,8 +87,23 @@ class TestLocking(EmulatorTest):
         self.fake.on([ADB, "devices"], devices)
         code, out, seen = self.gate("--", GATE)
         self.assertEqual(code, 0, out)
-        self.assertEqual(order, [("wait", False), ("ensure", True, False)])
+        self.assertEqual(order, [("wait", False), ("ensure", True, True)])
         self.assertTrue(self.p("status", "A-1.txt").read_text(encoding="utf-8").startswith("testing "))
+
+    def test_busy_slot_holds_no_emulator_lock(self):
+        slot = self.p("locks", "tests.lock")
+        slot.parent.mkdir(parents=True, exist_ok=True)
+        slot.write_text(f"B-9 2026-10-19T11:59:00Z {worker.self_token()}", encoding="utf-8")  # live holder
+        held = []
+
+        def waiting(_s):
+            held.append(self.p("locks", "emulator.lock").exists())
+            slot.unlink()  # B-9 finishes
+        clock.set_sleep(waiting)
+        code, out, seen = self.gate("--", GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(held, [False])
+        self.assertTrue(seen["emu_lock"] and seen["test_lock"])
 
     def test_ensure_failure_fails_run_without_gate_and_releases_lock(self):
         self.fake.on([ADB, "devices"], Result(0, "List of devices attached\n"))
@@ -100,6 +115,7 @@ class TestLocking(EmulatorTest):
         self.assertEqual(seen, {})  # gate never started
         self.assertIn("ERR refusing to boot Test_Phone", out)
         self.assertFalse(self.p("locks", "emulator.lock").exists())
+        self.assertFalse(self.p("locks", "tests.lock").exists())
 
 
 class FrontendWaiver(EmulatorTest):

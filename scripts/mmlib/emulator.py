@@ -73,6 +73,59 @@ def booted(cfg, serial):
     return r.ok and (r.out or "").strip() == "1"
 
 
+# ---------- physical device ----------
+
+def _shell(cfg, serial, *args):
+    return run.run([adb_exe(cfg), "-s", serial, "shell", *args], timeout=30)
+
+
+def device_serials(cfg):
+    """Physical devices from config.emulator.device: `serials` (a list), or the older single `serial`."""
+    dev = (cfg.get("emulator") or {}).get("device")
+    if not dev:
+        return []
+    return list(dev.get("serials") or [dev["serial"]])
+
+
+def phone(cfg, root, serial=None):
+    """(serial, None) when that device (default: the first) can take this run, else (None, why not). None, None = no
+    device configured.
+    The branch's runner must know to pick it up (supportFile reads ANDROID_SERIAL): an older one would boot an
+    emulator of its own."""
+    dev = (cfg.get("emulator") or {}).get("device")
+    if not dev:
+        return None, None
+    serial = serial or device_serials(cfg)[0]
+    support = os.path.join(root, dev["supportFile"])
+    try:
+        with open(support, encoding="utf-8", errors="replace") as f:
+            usable = "ANDROID_SERIAL" in f.read()
+    except OSError:
+        usable = False
+    if not usable:
+        return None, f"this branch's {dev['supportFile']} cannot use a physical device"
+    r = run.run([adb_exe(cfg), "devices"], timeout=30)
+    if not any(line.split()[:2] == [serial, "device"] for line in (r.out or "").splitlines()):
+        return None, f"device {serial} is not connected"
+    window = _shell(cfg, serial, "dumpsys", "window")
+    if not window.ok or "mDreamingLockscreen=true" in window.out:
+        return None, f"device {serial} is locked or not answering"
+    return serial, None
+
+
+def keep_awake(cfg, serial):
+    """Screen on while on USB for the length of a run. -> the setting to hand back to restore_awake."""
+    r = _shell(cfg, serial, "settings", "get", "global", "stay_on_while_plugged_in")
+    _shell(cfg, serial, "input", "keyevent", "KEYCODE_WAKEUP")
+    _shell(cfg, serial, "svc", "power", "stayon", "usb")
+    value = (r.out or "").strip()
+    return value if value.isdigit() else "0"
+
+
+def restore_awake(cfg, serial, value):
+    _shell(cfg, serial, "settings", "put", "global", "stay_on_while_plugged_in", value)
+
+
 # ---------- process table ----------
 
 @dataclass
@@ -171,6 +224,9 @@ def _wait(cfg, on_tick, prefer):
 
 def ensure(cfg, on_tick=None, log_path=None):
     """(serial, how): how = online | waited | booted. Raises MMError when no booted emulator can be had."""
+    if (cfg["emulator"].get("device") or {}).get("only"):
+        raise MMError("config.emulator.device.only: no emulator allowed → fix the phone (connected, unlocked) or "
+                      "update the branch's test runner to read ANDROID_SERIAL, then retry")
     avd, want = conf(cfg, "avd"), conf(cfg, "serial")
     devs = online_devices(cfg)
     if devs:
