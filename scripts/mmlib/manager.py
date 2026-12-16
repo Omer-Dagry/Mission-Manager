@@ -166,6 +166,31 @@ def remove_worktree(ctx, ln):
     return True
 
 
+def clean_dirs(ctx, ln):
+    """Delete config.cleanDirs (build output) in a lane worktree that is kept after a merge or park. Only folders
+    git ignores and tracks nothing in. Best effort, never blocks ingest. Returns a line suffix."""
+    wt = (ln or {}).get("worktree")
+    if not wt or not Path(wt).exists():
+        return ""
+    removed = []
+    for rel in C.load(ctx).get("cleanDirs") or []:
+        path = Path(wt) / rel
+        if not path.is_dir():
+            continue
+        tracked = git(ctx, "-C", wt, "ls-files", "--", rel)
+        if (path.is_symlink() or Path(wt).resolve() not in path.resolve().parents
+                or not git(ctx, "-C", wt, "check-ignore", "-q", "--", rel + "/").ok
+                or not tracked.ok or tracked.out.strip()):
+            emit("WARN", f"{ln['id']}: cleanDirs {rel} kept (not an ignored, untracked folder inside the worktree)")
+            continue
+        ctx.act(f"delete {fwd(path)}", shutil.rmtree, path, ignore_errors=True)
+        if not ctx.dry and path.exists():
+            emit("WARN", f"{ln['id']}: could not fully delete {fwd(path)}")
+            continue
+        removed.append(rel)
+    return f"; cleaned {','.join(removed)}" if removed else ""
+
+
 def remove_reviewer_worktrees(ctx, keys):
     """Remove the worktrees and branches t3code made for the reviewers of finished missions, found by the branch
     name mm asked for. Never forced: uncommitted files or commits found on no remote keep both. Returns how many
@@ -575,6 +600,8 @@ def ingest_merged(ctx, st, m, f):
         else:
             line += close_lane(ctx, st, ln)
     line += delete_local_branch(ctx, st, ln, m)
+    if ln and ln.get("queue"):  # an emptied lane loses its whole worktree
+        line += clean_dirs(ctx, ln)
     if remove_reviewer_worktrees(ctx, [key]):
         line += "; reviewer worktree removed"
     emit("REPORT", line)
@@ -724,6 +751,7 @@ def ingest_awaiting(ctx, st, m, f):
             ln["current"] = None
         ln["hold"] = None
         line += park_worktree(ctx, st, ln, m)
+        line += clean_dirs(ctx, ln)
         nstate, nkey, ndet = schedule.lane_next(st, ln)
         line += f"; {ln['id']} next={nkey or '-'} {nstate}" + (f" {ndet}" if ndet else "")
     emit("REPORT", line)

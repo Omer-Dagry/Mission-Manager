@@ -133,6 +133,11 @@ def validate(cfg, repo=None):
         errs.append("maxTests must be null (unlimited) or a whole number >= 1")
     if not isinstance(cfg["envFiles"], list) or not isinstance(cfg["workerInstructions"], list):
         errs.append("envFiles and workerInstructions must be lists")
+    dirs = cfg.get("cleanDirs", [])
+    if not isinstance(dirs, list) or not all(
+            isinstance(d, str) and d.strip("./") and not os.path.isabs(d)
+            and not {"..", ".git"} & set(d.replace("\\", "/").split("/")) for d in dirs):
+        errs.append("cleanDirs must be a list of folders relative to the worktree (no '..' or .git)")
 
     providers = cfg["providers"]
     if not isinstance(providers, list) or not providers or not all(isinstance(p, str) and p for p in providers):

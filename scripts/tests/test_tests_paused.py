@@ -2,8 +2,10 @@
 import json
 import os
 import unittest
+from unittest import mock
 
 from helpers import MERGED_REPORT, lane, mission
+from mmlib import manager
 from mmlib import reports
 from mmlib import state as S
 from mmlib.run import Result
@@ -215,6 +217,12 @@ class PausedManager(DispatchTest):
         self.assertIn("READY L1 A-2", out)
         self.assertIn("READY L2 B-1", out)  # no area hold from the parked mission
         self.assertNotIn("HELD", out)
+
+    def test_parking_cleans_dirs(self):
+        with mock.patch.object(manager, "clean_dirs", return_value="; cleaned app/build") as clean:
+            out = self.park()[1]
+        self.assertIn("; cleaned app/build", out)
+        self.assertEqual(clean.call_count, 1)
 
     def test_tick_dispatches_next_mission_under_pause(self):
         self.park()

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import MERGED_REPORT, MMTest, base_config, lane, mission, state
+from mmlib import manager
 from mmlib import config as C
 from mmlib import reports, schedule
 from mmlib import state as S
@@ -68,6 +69,14 @@ class Ingest(MMTest):
         code, out = self.mm("status")
         self.assertIn("L1 idle next=A-2 ready", out)
 
+    def test_merged_cleans_dirs_of_a_kept_lane(self):
+        self.two_lanes()
+        self.report("A-1", MERGED_REPORT.format(pr=14, key="A-1", areas="backend/x"))
+        with mock.patch.object(manager, "clean_dirs", return_value="; cleaned app/build") as clean:
+            code, out = self.mm("ingest")
+        self.assertIn("; cleaned app/build", out)
+        self.assertEqual(clean.call_count, 1)
+
     def test_merged_overlap_holds_lane(self):
         self.two_lanes()
         self.report("A-1", MERGED_REPORT.format(pr=14, key="A-1", areas="frontend/y/widgets"))
@@ -84,6 +93,14 @@ class Ingest(MMTest):
         self.assertIn("L1 done → worktree removed, lane archived", out)
         self.assertTrue(self.fake.called("git", "worktree", "remove", wt))
         self.assertEqual(self.state()["lanes"], [])
+
+    def test_last_mission_does_not_clean_dirs(self):
+        wt = self.worktree("L1")
+        self.write_state(state([mission("A-1", "L1", "running")], [lane("L1", ["A-1"], "A-1", wt, "s1")]))
+        self.report("A-1", MERGED_REPORT.format(pr=3, key="A-1", areas="x"))
+        with mock.patch.object(manager, "clean_dirs") as clean:
+            self.mm("ingest")
+        clean.assert_not_called()
 
     def test_merged_deletes_local_branch_detaching_kept_worktree(self):
         wt1, _ = self.two_lanes()
