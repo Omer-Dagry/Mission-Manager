@@ -48,7 +48,7 @@ The only source of repo-specific settings. **Every key must be present**; `null`
   "sweepDir": null
 }
 ```
-A flag already in the command is not added again. `mm` runs `docker compose -p <project> down -v` (containers and volumes) when it kills a run on timeout (unless the command has `testIsolation.keepStackArg`, an optional switch such as `--keep-stack`) and when it removes a lane's worktree. `ports` are the base ports the test stack binds; each run leases an offset where all are free (`[]` = no leasing). An `env` value already exported wins. `sweepDir` (may use `{project}`): processes running from it are killed after a run.
+A flag already in the command is not added again. `mm` runs `docker compose -p <project> down -v` (containers and volumes) when it kills a run on timeout (unless the command has `testIsolation.keepStackArg`, an optional switch such as `--keep-stack`) and when it removes a lane's worktree. `ports` are the base ports the test stack binds; each run leases an offset where all are free (`[]` = no leasing). An `env` value already exported wins, except `PATH` (configured entries go first) and `JAVA_HOME` (configured value wins). `sweepDir` (may use `{project}`): processes running from it are killed after a run.
 
 ```json
 "emulator": {
