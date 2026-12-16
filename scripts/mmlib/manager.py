@@ -120,6 +120,20 @@ def sweep_leftovers(ctx, ln, wt):
     return True
 
 
+def lane_project(iso, lane_id):
+    """testIsolation.project with {lane} filled: L1 -> e.g. app-test-l1."""
+    return iso["project"].replace("{lane}", re.sub(r"[^a-z0-9_-]", "-", (lane_id or "L0").lower()))
+
+
+def compose_down(ctx, project):
+    """Tear a lane's own test stack down, volumes included (`down -v`): the test stack is disposable and a killed
+    run or a finished lane would otherwise leave its volumes behind. Best effort."""
+    r = ctx.act(f"docker compose -p {project} down -v", run.run,
+                ["docker", "compose", "-p", project, "down", "-v", "--remove-orphans"], timeout=300)
+    if r is not None and not r.ok and r.code != 127:  # 127 = no docker here
+        emit("WARN", f"test stack {project} not torn down: {short(r.err, 160)} → docker compose -p {project} down -v")
+
+
 def remove_worktree(ctx, ln):
     """True when the lane has no worktree left. Never forces; dirty trees are kept and reported."""
     wt = ln.get("worktree")
@@ -134,6 +148,9 @@ def remove_worktree(ctx, ln):
         emit("TODO", f"ask user: {ln['id']} worktree dirty, kept ({wt}): {short(' | '.join(dirty[:6]), 200)}")
         return False
     release_worktree(ctx, ln, wt)
+    iso = C.load(ctx).get("testIsolation")
+    if iso:
+        compose_down(ctx, lane_project(iso, ln["id"]))
     r = None
     for attempt in range(3):  # transient handles (indexer, AV, just-stopped process) clear within seconds
         r = ctx.act(f"git worktree remove {wt}", git, ctx, "worktree", "remove", wt)

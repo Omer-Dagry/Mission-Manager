@@ -250,7 +250,10 @@ class WorktreeRelease(MMTest):
         wt = self.worktree("L1")
         self.lane_state(wt)
         self.mm("ingest")
-        self.assertFalse(self.fake.called("docker"))
+        self.assertFalse(self.fake.called("docker", "rm"))
+        # the lane's own test stack still goes, volumes included
+        self.assertEqual(self.fake.called("docker"),
+                         [["docker", "compose", "-p", "app-test-l1", "down", "-v", "--remove-orphans"]])
 
     def test_retries_then_succeeds(self):
         wt = self.worktree("L1")
