@@ -194,10 +194,10 @@ def sweep_path_orphans(prefix):
         pass
 
 
-def run_watched(args, cwd=None, timeout=3600, env=None, on_tick=None, tick=60):
+def run_watched(args, cwd=None, timeout=3600, env=None, on_tick=None, tick=60, on_output=None):
     """Long run: calls on_tick() every `tick`s (heartbeat, lock refresh); on timeout (seconds; None/0 = none)
     kills the whole process tree and returns code 124 with timed_out=True. Output goes to temp files so a
-    chatty child cannot block."""
+    chatty child cannot block. `on_output(stdout so far)` runs on each tick (POSIX only)."""
     args = [str(a) for a in args]
     if _runner is not None:
         return _runner(args, str(cwd) if cwd else None)
@@ -227,6 +227,8 @@ def run_watched(args, cwd=None, timeout=3600, env=None, on_tick=None, tick=60):
                     break
                 if on_tick:
                     on_tick()
+                if on_output and hasattr(os, "pread"):  # pread: the child shares this file offset, never seek it
+                    on_output(os.pread(fo.fileno(), os.fstat(fo.fileno()).st_size, 0).decode("utf-8", "replace"))
 
         def text(f):
             f.seek(0)

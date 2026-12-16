@@ -1,6 +1,7 @@
 """<repo>/.missions/config.json: everything repo-specific. No hidden defaults: every key must be present
 (null = feature off). `mm config-init` writes the template; `mm config-check` validates."""
 import os
+import re
 from pathlib import Path
 
 from . import run
@@ -13,7 +14,8 @@ RESOLVERS = ("flutter-l10n",)
 ISOLATION_KEYS = ("match", "args", "project", "ports", "portStep", "env", "sweepDir")
 EMULATOR_KEYS = ("avd", "serial", "androidSdk", "headless", "memoryMb", "noSnapshot", "gpu", "logOutput",
                  "bootMaxMin", "idleCloseMin", "timeoutMin", "match", "unlessArgs", "skipArg", "waiver", "areaRegex",
-                 "textRegex")
+                 "textRegex",
+                 "device")
 JIRA_KEYS = ("siteUrl", "jql", "label", "doneOnMerge", "statuses")
 
 
@@ -109,6 +111,8 @@ def _section(errs, name, value, keys):
 
 def validate(cfg, repo=None):
     """Return a list of problems; empty = usable."""
+    if isinstance(cfg.get("emulator"), dict):
+        cfg["emulator"] = {"device": None, **cfg["emulator"]}  # optional too
     errs = [f"{k} missing" for k in template() if k not in cfg]
     if errs:
         return errs
@@ -176,6 +180,16 @@ def validate(cfg, repo=None):
             errs.append("emulator.gpu must be null (use the AVD's own) or a -gpu mode name")
         errs += [f"emulator.{k} must be true or false" for k in ("headless", "noSnapshot", "logOutput")
                  if not isinstance(emu[k], bool)]
+        dev = emu["device"]
+        if dev is not None and not (isinstance(dev, dict) and (dev.get("serial") or dev.get("serials")) and dev.get("supportFile")
+                                    and isinstance(dev.get("serials", []), list)
+                                    and all(isinstance(s, str) and s for s in dev.get("serials", []))):
+            errs.append("emulator.device must be null or {serial | serials, supportFile}")
+        if isinstance(dev, dict) and dev.get("localDoneRegex") is not None:
+            try:
+                re.compile(dev["localDoneRegex"])
+            except (re.error, TypeError) as e:
+                errs.append(f"emulator.device.localDoneRegex: bad regex: {e}")
     if cfg["conflictResolver"] is not None and cfg["conflictResolver"] not in RESOLVERS:
         errs.append(f"conflictResolver must be null or one of {', '.join(RESOLVERS)}")
     if repo is not None:

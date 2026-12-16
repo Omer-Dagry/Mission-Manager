@@ -291,19 +291,24 @@ class TestLock:
                 return self._try(path, depth + 1)
             return False
 
-    def __enter__(self):
+    def try_enter(self):
+        """Take a free slot without waiting. True = held."""
         self.ctx.p("locks").mkdir(parents=True, exist_ok=True)
-        while True:
-            for k in range(1, self.limit + 1):
-                path = self._slot(k)
-                if self._try(path):
-                    self.path = path
-                    return self
+        for k in range(1, self.limit + 1):
+            path = self._slot(k)
+            if self._try(path):
+                self.path = path
+                return True
+        return False
+
+    def __enter__(self):
+        while not self.try_enter():
             if self.on_wait:
                 self.on_wait()
             else:
                 write_hb(self.ctx, self.key, "testing")  # all slots busy: queued, still alive
             clock.sleep(self.poll)
+        return self
 
     def __exit__(self, *exc):
         if self.path and owns(self.path, self.key):
@@ -312,6 +317,55 @@ class TestLock:
             except FileNotFoundError:
                 pass
         self.path = None
+
+
+def enter_emulator_run(ctx, emu_lock, slot):
+    """Take a test slot (if limited) and the emulator lock together, or neither: a queued run holds nothing. Slot
+    first, so the emulator lock is only touched when the run can really start (it resets the idle window)."""
+    while True:
+        if not slot or slot.try_enter():
+            if emu_lock.try_enter():
+                return
+            if slot:
+                slot.__exit__(None, None, None)
+        write_hb(ctx, emu_lock.key, "testing")
+        clock.sleep(emu_lock.poll)
+
+
+def enter_device_run(ctx, cfg, key, root, slot):
+    """Take a test slot (if limited) and the lock of one free, usable physical device together, or neither. Waits
+    while a device is held by another run. -> (serial, lock, None), or (None, None, why) when none can take it."""
+    while True:
+        why, busy = [], False
+        if not slot or slot.try_enter():
+            for i, serial in enumerate(emulator.device_serials(cfg)):
+                # the first device keeps the old `emulator` lock name: runs and manual takers of it still exclude
+                lk = TestLock(ctx, key, 1, name="emulator" if i == 0 else f"device-{serial}")
+                if not lk.try_enter():
+                    busy = True
+                    continue
+                _, no = emulator.phone(cfg, root, serial)
+                if not no:
+                    return serial, lk, None
+                lk.__exit__(None, None, None)
+                why.append(no)
+            if slot:
+                slot.__exit__(None, None, None)
+        else:
+            busy = True
+        if not busy:
+            return None, None, "; ".join(why)
+        write_hb(ctx, key, "testing")
+        clock.sleep(30)
+
+
+def free_slot_on_marker(slot, regex):
+    """on_output callback: give the test slot back once the output shows that only the device stage is left."""
+    def check(text):
+        if slot.path and re.search(regex, text):
+            slot.__exit__(None, None, None)
+            emit("NOTE", "device stage started: test slot freed (a physical device does not count to maxTests)")
+    return check
 
 
 def test_limit(cfg):
@@ -709,8 +763,9 @@ def cmd_test(ctx, args):
         raise UsageError("config.emulator is null: no emulator runs in this repo")
     limit_min = test_timeout_min(cfg, emu, getattr(args, "timeout_min", None))
     kind = "emulator" if emu else "no-emulator"
-    # One emulator machine-wide, one gate on it at a time: locks/emulator.lock (semaphore of 1).
-    emu_lock = TestLock(ctx, args.key, 1, name="emulator") if emu else None
+    # One gate per device at a time: locks/emulator.lock (the emulator, or the first physical device) and
+    # locks/device-<serial>.lock for every further physical device.
+    emu_lock = None
     run_started = None
     env_extra = {}
     before = proof.snapshot()
@@ -723,20 +778,43 @@ def cmd_test(ctx, args):
         if lease:
             lease.touch()
 
-    # Lock order: emulator lock -> (ensure booted) -> test slot -> RAM wait -> port lease. Non-emulator runs never
-    # take the emulator lock and emulator runs take it before any test slot, so there is no cycle (no deadlock) and a
-    # lane queued for the emulator holds no test slot that non-emulator lanes could use.
-    if emu_lock:
-        emu_lock.__enter__()
+    # Emulator runs take a test slot and the emulator lock together or not at all, so nothing is held while queued (no
+    # deadlock, no slot or device blocked by a waiter). Then: (ensure booted) -> RAM wait -> port lease.
+    awake = on_output = None
+    if emu:
+        serial = why = None
+        if not getattr(args, "no_device", False) and emulator.device_serials(cfg):
+            top = run.run(["git", "rev-parse", "--show-toplevel"], timeout=60)
+            # a command that is not the full test script only drives the device: it needs no test slot at all
+            full_run = (cfg["emulator"]["match"] or "").lower() in command.lower()
+            serial, emu_lock, why = enter_device_run(ctx, cfg, args.key, (top.out or "").strip() or os.getcwd(),
+                                                     lock if full_run else None)
+            if emu_lock and not full_run:
+                lock = None
+        if why:
+            if cfg["emulator"]["device"].get("only"):
+                raise MMError(f"{why} → no emulator allowed (config.emulator.device.only): fix the device, then rerun")
+            emit("NOTE", f"{why} → using the emulator")
+        if not emu_lock:
+            emu_lock = TestLock(ctx, args.key, 1, name="emulator")
+            enter_emulator_run(ctx, emu_lock, lock)
         try:
-            serial, how = ensure_emulator(ctx, cfg, args.key, tick)
+            if serial:
+                how, awake = "physical device", emulator.keep_awake(cfg, serial)
+                marker = cfg["emulator"]["device"].get("localDoneRegex")
+                if lock and marker:
+                    on_output = free_slot_on_marker(lock, marker)
+            else:
+                serial, how = ensure_emulator(ctx, cfg, args.key, tick)
         except BaseException:
-            emu_lock.__exit__(None, None, None)
+            for lk in (lock, emu_lock):
+                if lk:
+                    lk.__exit__(None, None, None)
             raise
-        emit("EMULATOR", f"{serial} ({how}); emulator lock held for this run")
+        emit("EMULATOR", f"{serial} ({how}); lock {emu_lock.path.name} held for this run")
         env_extra["ANDROID_SERIAL"] = serial
     try:
-        if lock:
+        if lock and not emu_lock:
             lock.__enter__()
         ram_note = wait_for_ram(cfg, tick)
         if ram_note:
@@ -753,12 +831,15 @@ def cmd_test(ctx, args):
             env.update(MM_TEST_PORT_OFFSET=str(offset), MM_TEST_PROJECT=project)
         run_started = clock.now()  # the limit starts here: test-lock / port queue time never counts
         r = run.run_watched(shell_cmd(command), cwd=os.getcwd(), env=env, on_tick=tick,
-                            timeout=limit_min * 60 if limit_min else None)
+                            timeout=limit_min * 60 if limit_min else None,
+                            **({"on_output": on_output} if on_output else {}))
     finally:
         if lease:
             lease.__exit__(None, None, None)
         if emu_lock:
             touch_emulator_use(ctx)  # the idle window starts when the gate ends
+        if awake is not None:
+            emulator.restore_awake(cfg, env_extra["ANDROID_SERIAL"], awake)
         for lk in (lock, emu_lock):
             if lk:
                 lk.__exit__(None, None, None)
