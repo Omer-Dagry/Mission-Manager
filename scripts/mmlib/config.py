@@ -16,6 +16,7 @@ EMULATOR_KEYS = ("avd", "serial", "androidSdk", "headless", "memoryMb", "noSnaps
                  "bootMaxMin", "idleCloseMin", "timeoutMin", "match", "unlessArgs", "skipArg", "waiver", "areaRegex",
                  "textRegex",
                  "device")
+SELECTION_KEYS = ("script", "alwaysFull", "neutral", "suites", "waiver")
 JIRA_KEYS = ("siteUrl", "jql", "label", "doneOnMerge", "statuses")
 
 
@@ -111,6 +112,7 @@ def _section(errs, name, value, keys):
 
 def validate(cfg, repo=None):
     """Return a list of problems; empty = usable."""
+    cfg = {"suiteSelection": None, **cfg}  # optional: configs written before it stay valid
     if isinstance(cfg.get("emulator"), dict):
         cfg["emulator"] = {"device": None, **cfg["emulator"]}  # optional too
     errs = [f"{k} missing" for k in template() if k not in cfg]
@@ -190,6 +192,17 @@ def validate(cfg, repo=None):
                 re.compile(dev["localDoneRegex"])
             except (re.error, TypeError) as e:
                 errs.append(f"emulator.device.localDoneRegex: bad regex: {e}")
+    if _section(errs, "suiteSelection", cfg["suiteSelection"], SELECTION_KEYS):
+        sel = cfg["suiteSelection"]
+        suites = sel["suites"] if isinstance(sel["suites"], list) else []
+        if not suites or not all(isinstance(s, dict) and s.get("skipArg") and s.get("paths") for s in suites):
+            errs.append("suiteSelection.suites must be a list of {skipArg, paths}")
+            suites = []
+        for p in [sel["alwaysFull"], sel["neutral"]] + [s["paths"] for s in suites]:
+            try:
+                re.compile(p or "")
+            except re.error as e:
+                errs.append(f"suiteSelection: bad regex {p!r}: {e}")
     if cfg["conflictResolver"] is not None and cfg["conflictResolver"] not in RESOLVERS:
         errs.append(f"conflictResolver must be null or one of {', '.join(RESOLVERS)}")
     if repo is not None:

@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 from helpers import MMTest, isolation, lane, mission, state
 from mmlib import clock, run, worker
@@ -52,6 +53,18 @@ class Heartbeat(WorkerTest):
 
 
 class Tests(WorkerTest):
+    def test_baseline_is_never_narrowed_by_the_diff(self):
+        self.write_state(state([mission("A-1", "L1", "running", branch="feat/A-1")],
+                               [lane("L1", ["A-1"], "A-1", thread="worker-1")], maxTests=1, minFreeRamGb=0,
+                               testCommand="x", suiteSelection={"script": "t.ps1"}))
+        for shell in ("bash", "cmd"):
+            self.fake.on([shell], Result(0, "ok"))
+        with mock.patch("mmlib.worker.select_suites", return_value=None) as pick:
+            self.mm("test", "A-1", "--baseline")
+            pick.assert_not_called()
+            self.mm("test", "A-1")
+            pick.assert_called_once()
+
     def test_pass_no_log(self):
         self.fake.on(["bash"], Result(0, "Passed!  - Failed: 0, Passed: 412\n"))
         self.fake.on(["cmd"], Result(0, "Passed!  - Failed: 0, Passed: 412\n"))

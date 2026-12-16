@@ -158,6 +158,8 @@ def build_parser():
                    help="force an emulator run: emulator lock + ensure + timeout (default: detected from the command)")
     c.add_argument("--no-device", action="store_true",
                    help="run the emulator stage on the emulator even when config.emulator.device could take it")
+    c.add_argument("--all-suites", action="store_true",
+                   help="run every suite, ignoring config.suiteSelection and the mission's emulator rule")
     c.add_argument("--no-emulator", dest="emulator", action="store_false",
                    help="force a no-emulator run (no emulator lock, no-emulator timeout)")
     c.add_argument("--timeout-min", type=int, default=None, help="run wall-clock limit in minutes (0 = none)")
