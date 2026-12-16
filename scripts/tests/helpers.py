@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mm  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from mmlib import clock, config as C, emulator, run, t3  # noqa: E402
+from mmlib import clock, codegraph, config as C, emulator, run, t3  # noqa: E402
 from mmlib.run import Result  # noqa: E402
 
 NOW = datetime(2026, 10, 19, 12, 0, 0, tzinfo=timezone.utc)
@@ -112,6 +112,8 @@ class MMTest(unittest.TestCase):
         self._emu_patches.append(mock.patch.object(t3, "find", return_value=None))
         # Companion skills: never the ones installed on this machine. Tests add their own under self.tmp.
         self._emu_patches.append(mock.patch.object(C, "SKILLS_DIR", self.tmp / "companions"))
+        # codebase-memory-mcp: never the installed one; test_codegraph turns it on.
+        self._emu_patches.append(mock.patch.object(codegraph, "available", return_value=False))
         for p in self._emu_patches:
             p.start()
         run.set_runner(self.fake)

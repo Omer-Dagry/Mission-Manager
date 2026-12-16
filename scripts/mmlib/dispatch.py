@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import config as C
-from . import clock, heartbeat, hooks, jira, schedule, threads, watch
+from . import clock, codegraph, heartbeat, hooks, jira, schedule, threads, watch
 from . import state as S
 from .fsio import read_text, write_atomic
 from .manager import NO_WORKER, dirty_lines, fwd, git, record_resume, state_lock
@@ -149,7 +149,8 @@ def build_prompt(ctx, st, m, ln, kind, answer=None, worktree=None):
     err = m.get("lastError") or "unknown error"
     paused = S.tests_paused(ctx)
     flags = {"paused": paused, "emulator": bool(st["config"].get("emulator")), "repoRules": bool(v["repoRules"]),
-             "manager": bool(v["manager"]), "codingSkill": bool(v["codingSkill"])}
+             "manager": bool(v["manager"]), "codingSkill": bool(v["codingSkill"]),
+             "codeGraph": codegraph.available()}
 
     def full():
         return render(read_text(TEMPLATE), v, v["delivery"], flags)
@@ -295,6 +296,7 @@ def create_worktree(ctx, st, ln, base):
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(s, d)
         ctx.act(f"copy env file {rel}", copy)
+    codegraph.setup(ctx, wt)
     return wt
 
 
