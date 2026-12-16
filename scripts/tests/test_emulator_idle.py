@@ -21,6 +21,7 @@ class Idle(MMTest):
         self.started = []
         self.patches = [
             mock.patch.object(emulator, "qemu_identities", lambda: list(self.live)),
+            mock.patch.object(worker, "own_scope", lambda: []),
             mock.patch.object(emulator, "device_driven", lambda table=None: self.driven),
             mock.patch.object(emulator, "spawn_detached", lambda args, log_path=None: self.started.append(args) or 1),
         ]
