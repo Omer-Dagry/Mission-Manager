@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import clock, emulator, heartbeat, jira, proof, run, t3, threads
 from . import config as C
+from .watch import own_scope
 from . import state as S
 from .fsio import dump_json, load_json, read_text, write_atomic
 from .manager import fwd
@@ -401,8 +402,9 @@ def start_reaper(ctx, cfg):
     """Detached `mm emulator reap` for an mm-booted emulator (a second one exits at once). Never fails the caller."""
     if idle_close_min(cfg) <= 0 or not owned_path(ctx).exists():
         return
-    args = [sys.executable, str(Path(__file__).resolve().parent.parent / "mm.py"), "--repo", str(ctx.repo),
-            "emulator", "reap"]
+    # own_scope: started from a worker's `mm test`, the reaper must outlive that worker's session.
+    args = own_scope() + [sys.executable, str(Path(__file__).resolve().parent.parent / "mm.py"), "--repo",
+                          str(ctx.repo), "emulator", "reap"]
     try:
         emulator.spawn_detached(args, ctx.p("logs", "emulator-reaper.log"))
     except (MMError, OSError) as e:

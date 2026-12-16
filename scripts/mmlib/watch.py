@@ -11,6 +11,8 @@ It exits when nothing is left to watch; the next dispatch, resume, tick or sync 
 restart of the PC, which kills it).
 """
 import os
+import shutil
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -228,6 +230,20 @@ def alive(rec):
     return not rec.get("pid") or pid_exists(rec["pid"])  # no pid yet: just started
 
 
+def own_scope():
+    """Command prefix that puts the watcher in its own systemd user scope. A detached child stays in the caller's
+    cgroup, so a host that runs agents in scopes kills it with the agent session. [] where unavailable."""
+    run = shutil.which("systemd-run") if os.name != "nt" else None
+    if not run:
+        return []
+    prefix = [run, "--user", "--scope", "--quiet", "--collect", "--"]
+    try:
+        ok = subprocess.run(prefix + ["true"], capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    return prefix if ok else []
+
+
 def ensure(ctx):
     """Have one watcher running while there is something to watch. Never fails the caller."""
     if ctx.dry:
@@ -248,7 +264,7 @@ def ensure(ctx):
                     "watch", "run", "--token", token]
             ctx.p("logs").mkdir(parents=True, exist_ok=True)
             try:
-                emulator.spawn_detached(args, ctx.p("logs", "watch.log"), hidden_console=True)
+                emulator.spawn_detached(own_scope() + args, ctx.p("logs", "watch.log"), hidden_console=True)
             except (MMError, OSError):
                 record_path(ctx).unlink(missing_ok=True)
                 raise
